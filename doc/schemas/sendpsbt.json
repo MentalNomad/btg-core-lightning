@@ -1,0 +1,83 @@
+{
+  "$schema": "../rpc-schema-draft.json",
+  "type": "object",
+  "rpc": "sendpsbt",
+  "title": "Command to finalize, extract and send a partially signed bitcoin transaction (PSBT).",
+  "description": [
+    "The **sendpsbt** is a low-level RPC command which sends a fully-signed PSBT.  If the PSBT is the same one promised by a channel (via fundchannel_complete) it will also be associated with that channel and re-transmitted if necessary on restart."
+  ],
+  "request": {
+    "required": [
+      "psbt"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "psbt": {
+        "type": "string",
+        "description": [
+          "The fully signed psbt to be sent."
+        ]
+      },
+      "reserve": {
+        "type": "u32",
+        "description": [
+          "Number of blocks to increase reservation of any of our inputs by."
+        ],
+        "default": "72"
+      }
+    }
+  },
+  "response": {
+    "required": [
+      "tx",
+      "txid"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "tx": {
+        "type": "hex",
+        "description": [
+          "The raw transaction which was sent."
+        ]
+      },
+      "txid": {
+        "type": "txid",
+        "description": [
+          "The txid of the **tx**."
+        ]
+      }
+    }
+  },
+  "errors": [
+    "On failure, one of the following error codes may be returned:",
+    "",
+    "- -32602: Error in given parameters or some error happened during the command process."
+  ],
+  "author": [
+    "Vincenzo Palazzo [vincenzo.palazzo@protonmail.com](mailto:vincenzo.palazzo@protonmail.com) wrote the initial version of this man page,",
+    "but many others did the hard work of actually implementing this rpc command."
+  ],
+  "see_also": [
+    "lightning-fundpsbt(7)",
+    "lightning-signpsbt(7)",
+    "lightning-listtransactions(7)"
+  ],
+  "resources": [
+    "Main web site: [https://github.com/ElementsProject/lightning](https://github.com/ElementsProject/lightning)"
+  ],
+  "examples": [
+    {
+      "request": {
+        "id": "example:sendpsbt#1",
+        "method": "sendpsbt",
+        "params": {
+          "psbt": "cHNidP8BAgQCAAAAAQMEbwAAAAEEAQpsbt711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000711000"
+        }
+      },
+      "response": {
+        "tx": "02000000000155multiw61000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000610006100061000",
+        "txid": "txid6100061000610006100061000610006100061000610006100061000"
+      }
+    }
+  ]
+}

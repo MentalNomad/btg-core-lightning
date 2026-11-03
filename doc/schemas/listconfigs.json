@@ -1,0 +1,2206 @@
+{
+  "$schema": "../rpc-schema-draft.json",
+  "type": "object",
+  "rpc": "listconfigs",
+  "title": "Command to list all configuration options.",
+  "description": [
+    "The **listconfigs** RPC command to list all configuration options, or with *config* only one."
+  ],
+  "categories": [
+    "readonly"
+  ],
+  "request": {
+    "required": [],
+    "additionalProperties": false,
+    "properties": {
+      "config": {
+        "type": "string",
+        "description": [
+          "Configuration option name to restrict return."
+        ]
+      }
+    }
+  },
+  "response": {
+    "required": [],
+    "additionalProperties": false,
+    "properties": {
+      "configs": {
+        "added": "v23.08",
+        "type": "object",
+        "comment": "Plugins can add fields to this, so we can't rule out additional properties :(",
+        "additionalProperties": true,
+        "required": [],
+        "properties": {
+          "conf": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "cmdline"
+                ],
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "developer": {
+            "type": "object",
+            "added": "v23.08",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "clear-plugins": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "disable-mpp": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              },
+              "plugin": {
+                "type": "string",
+                "description": [
+                  "Plugin which registered this configuration setting."
+                ]
+              }
+            }
+          },
+          "mainnet": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "regtest": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "signet": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "testnet": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "important-plugin": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "plugin": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "plugin-dir": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "lightning-dir": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "network": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default (can also be changed by `testnet`, `signet`, `regtest` options!)."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "allow-deprecated-apis": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_bool",
+              "source"
+            ],
+            "properties": {
+              "value_bool": {
+                "type": "boolean",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "rpc-file": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "disable-plugin": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "always-use-proxy": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_bool",
+              "source"
+            ],
+            "properties": {
+              "value_bool": {
+                "type": "boolean",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "daemon": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "wallet": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Always `...` (the value is concealed)."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "large-channels": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "experimental-dual-fund": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "experimental-splicing": {
+            "added": "v23.08",
+            "deprecated": [
+              "v26.04",
+              "v27.04"
+            ],
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "experimental-shutdown-wrong-funding": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "experimental-peer-storage": {
+            "added": "v23.02",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "experimental-anchors": {
+            "type": "object",
+            "added": "v23.08",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "database-upgrade": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_bool",
+              "source"
+            ],
+            "properties": {
+              "value_bool": {
+                "type": "boolean",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "rgb": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "hex",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ],
+                "maxLength": 6,
+                "minLength": 6
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "alias": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "pid-file": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "ignore-fee-limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_bool",
+              "source"
+            ],
+            "properties": {
+              "value_bool": {
+                "type": "boolean",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "watchtime-blocks": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "funding-confirms": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "cltv-delta": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "cltv-final": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "commit-time": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "fee-base": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "rescan": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "integer",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "fee-per-satoshi": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "max-concurrent-htlcs": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "htlc-minimum-msat": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_msat",
+              "source"
+            ],
+            "properties": {
+              "value_msat": {
+                "type": "msat",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "htlc-maximum-msat": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_msat",
+              "source"
+            ],
+            "properties": {
+              "value_msat": {
+                "type": "msat",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "max-dust-htlc-exposure-msat": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_msat",
+              "source"
+            ],
+            "properties": {
+              "value_msat": {
+                "type": "msat",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "min-capacity-sat": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u64",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              },
+              "dynamic": {
+                "type": "boolean",
+                "enum": [
+                  true
+                ],
+                "description": [
+                  "Can this be set by setconfig()."
+                ]
+              }
+            }
+          },
+          "addr": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "announce-addr": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "bind-addr": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "offline": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "autolisten": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_bool",
+              "source"
+            ],
+            "properties": {
+              "value_bool": {
+                "type": "boolean",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "proxy": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "disable-dns": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "announce-addr-discovered": {
+            "added": "v23.02",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "enum": [
+                  "true",
+                  "false",
+                  "auto"
+                ],
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "announce-addr-discovered-port": {
+            "added": "v23.02",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "encrypted-hsm": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "rpc-file-mode": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "log-level": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "log-prefix": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "log-file": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "log-timestamps": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_bool",
+              "source"
+            ],
+            "properties": {
+              "value_bool": {
+                "type": "boolean",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "force-feerates": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "subdaemon": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Field from config or cmdline."
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              }
+            }
+          },
+          "fetchinvoice-noconnect": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "set",
+              "source"
+            ],
+            "properties": {
+              "set": {
+                "type": "boolean",
+                "description": [
+                  "`true` if set in config or cmdline."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              },
+              "plugin": {
+                "added": "v23.08",
+                "type": "string",
+                "description": [
+                  "Plugin which registered this configuration setting."
+                ]
+              }
+            }
+          },
+          "tor-service-password": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_str",
+              "source"
+            ],
+            "properties": {
+              "value_str": {
+                "type": "string",
+                "description": [
+                  "Always `...` (the value is concealed)."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "announce-addr-dns": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_bool",
+              "source"
+            ],
+            "properties": {
+              "value_bool": {
+                "type": "boolean",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "require-confirmed-inputs": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_bool",
+              "source"
+            ],
+            "properties": {
+              "value_bool": {
+                "type": "boolean",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "commit-fee": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u64",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "commit-feerate-offset": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "autoconnect-seeker-peers": {
+            "added": "v24.11",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "value_int",
+              "source"
+            ],
+            "properties": {
+              "value_int": {
+                "type": "u32",
+                "added": "v24.11",
+                "description": [
+                  "Field from config or cmdline, or default."
+                ]
+              },
+              "source": {
+                "type": "string",
+                "added": "v24.11",
+                "description": [
+                  "Source of configuration setting."
+                ]
+              }
+            }
+          },
+          "currencyrate-add-source": {
+            "added": "v26.04",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "added": "v26.04",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "A source for cln-currencyrate to fetch price data from in the format of NAME,URL,MEMBERS"
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "added": "v26.04",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              },
+              "plugin": {
+                "type": "string",
+                "added": "v26.04",
+                "description": [
+                  "Plugin which registered this configuration setting."
+                ]
+              }
+            }
+          },
+          "currencyrate-disable-source": {
+            "added": "v26.04",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "values_str",
+              "sources"
+            ],
+            "properties": {
+              "values_str": {
+                "type": "array",
+                "added": "v26.04",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "The name of the cln-currencyrate source to disable"
+                  ]
+                }
+              },
+              "sources": {
+                "type": "array",
+                "added": "v26.04",
+                "items": {
+                  "type": "string",
+                  "description": [
+                    "Source of configuration setting."
+                  ]
+                }
+              },
+              "plugin": {
+                "type": "string",
+                "added": "v26.04",
+                "description": [
+                  "Plugin which registered this configuration setting."
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "pre_return_value_notes": [
+      "The returned values reflect the current configuration, including showing default values (`dev-` options are not shown unless specified as *config* explicitly).",
+      "",
+      "Note: as plugins can add options, not all configuration settings are listed here! The format of each entry is as follows:",
+      "",
+      "- **source** (string): source of configuration setting (`file`:`linenum`)",
+      "- **dynamic** (boolean, optional): true if this option is settable via setconfig",
+      "- **plugin** (string, optional): set if this is from a plugin",
+      "",
+      "Depending on the option type, exactly one of the following is present:",
+      "",
+      "- **set** (boolean, optional): for simple flag options",
+      "- **value_str** (string, optional): for string options",
+      "- **value_msat** (msat, optional): for msat options",
+      "- **value_int** (integer, optional): for integer options",
+      "- **value_bool** (boolean, optional): for boolean options"
+    ]
+  },
+  "errors": [
+    "On failure, one of the following error codes may be returned:",
+    "",
+    "- -32602: Error in given parameters or field with *config* name doesn't exist."
+  ],
+  "author": [
+    "Vincenzo Palazzo [vincenzo.palazzo@protonmail.com](mailto:vincenzo.palazzo@protonmail.com) wrote the initial version of this man page,",
+    "but many others did the hard work of actually implementing this rpc command."
+  ],
+  "see_also": [
+    "lightning-getinfo(7)",
+    "lightningd-config(5)"
+  ],
+  "resources": [
+    "Main web site: [https://github.com/ElementsProject/lightning](https://github.com/ElementsProject/lightning)"
+  ],
+  "examples": [
+    {
+      "request": {
+        "id": "example:listconfigs#1",
+        "method": "listconfigs",
+        "params": {
+          "config": "network"
+        }
+      },
+      "response": {
+        "configs": {
+          "network": {
+            "value_str": "regtest",
+            "source": "cmdline"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "id": "example:listconfigs#2",
+        "method": "listconfigs",
+        "params": {
+          "config": "experimental-dual-fund"
+        }
+      },
+      "response": {
+        "configs": {
+          "experimental-dual-fund": {
+            "set": true,
+            "source": "cmdline"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "id": "example:listconfigs#3",
+        "method": "listconfigs",
+        "params": {}
+      },
+      "response": {
+        "configs": {
+          "accept-htlc-tlv-type": {
+            "values_int": [],
+            "sources": []
+          },
+          "addr": {
+            "values_str": [
+              "127.0.0.1:19735"
+            ],
+            "sources": [
+              "cmdline"
+            ]
+          },
+          "alias": {
+            "value_str": "SILENTARTIST",
+            "source": "default"
+          },
+          "allow-deprecated-apis": {
+            "value_bool": true,
+            "source": "cmdline"
+          },
+          "always-use-proxy": {
+            "value_bool": false,
+            "source": "default"
+          },
+          "announce-addr": {
+            "values_str": [],
+            "sources": []
+          },
+          "announce-addr-discovered": {
+            "value_str": "auto",
+            "source": "default"
+          },
+          "announce-addr-discovered-port": {
+            "value_int": 19846,
+            "source": "default"
+          },
+          "autoclean-cycle": {
+            "value_int": 3600,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/autoclean",
+            "dynamic": true
+          },
+          "autoclean-expiredinvoices-age": {
+            "value_int": 300,
+            "source": "/tmp/.lightning/regtest/config.setconfig:2",
+            "plugin": "/root/lightning/plugins/autoclean",
+            "dynamic": true
+          },
+          "autoconnect-seeker-peers": {
+            "value_int": 0,
+            "source": "cmdline"
+          },
+          "autolisten": {
+            "value_bool": false,
+            "source": "default"
+          },
+          "bind-addr": {
+            "values_str": [],
+            "sources": []
+          },
+          "bitcoin-datadir": {
+            "value_str": "/tmp/.lightning/",
+            "source": "cmdline",
+            "plugin": "/root/lightning/plugins/bcli"
+          },
+          "bitcoin-retry-timeout": {
+            "value_int": 60,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/bcli"
+          },
+          "bitcoin-rpcclienttimeout": {
+            "value_int": 60,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/bcli"
+          },
+          "bitcoin-rpcpassword": {
+            "value_str": "...",
+            "source": "cmdline",
+            "plugin": "/root/lightning/plugins/bcli"
+          },
+          "bitcoin-rpcport": {
+            "value_int": 18332,
+            "source": "cmdline",
+            "plugin": "/root/lightning/plugins/bcli"
+          },
+          "bitcoin-rpcuser": {
+            "value_str": "rpcuser",
+            "source": "cmdline",
+            "plugin": "/root/lightning/plugins/bcli"
+          },
+          "clear-plugins": {
+            "set": false,
+            "source": "default"
+          },
+          "cltv-delta": {
+            "value_int": 6,
+            "source": "cmdline"
+          },
+          "cltv-final": {
+            "value_int": 5,
+            "source": "cmdline"
+          },
+          "commit-fee": {
+            "value_int": 100,
+            "source": "default"
+          },
+          "commit-feerate-offset": {
+            "value_int": 5,
+            "source": "default"
+          },
+          "commit-time": {
+            "value_int": 10,
+            "source": "default"
+          },
+          "daemon": {
+            "set": false,
+            "source": "default"
+          },
+          "dev-autoclean-max-batch": {
+            "value_int": 100,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/autoclean",
+            "dynamic": true
+          },
+          "dev-bitcoind-poll": {
+            "value_int": 3,
+            "source": "cmdline"
+          },
+          "dev-crash-after": {
+            "value_str": "3600",
+            "source": "cmdline"
+          },
+          "dev-fail-on-subdaemon-fail": {
+            "set": true,
+            "source": "cmdline"
+          },
+          "dev-fast-gossip": {
+            "set": true,
+            "source": "cmdline"
+          },
+          "dev-hsmd-no-preapprove-check": {
+            "set": true,
+            "source": "cmdline"
+          },
+          "dev-invoice-bpath-scid": {
+            "set": false,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/offers"
+          },
+          "dev-no-plugin-checksum": {
+            "set": true,
+            "source": "cmdline"
+          },
+          "dev-no-version-checks": {
+            "set": true,
+            "source": "cmdline"
+          },
+          "developer": {
+            "set": true,
+            "source": "cmdline"
+          },
+          "disable-dns": {
+            "set": true,
+            "source": "cmdline"
+          },
+          "disable-mpp": {
+            "set": false,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/pay"
+          },
+          "disable-plugin": {
+            "values_str": [],
+            "sources": []
+          },
+          "encrypted-hsm": {
+            "set": false,
+            "source": "default"
+          },
+          "experimental-dual-fund": {
+            "set": true,
+            "source": "cmdline"
+          },
+          "experimental-quiesce": {
+            "set": false,
+            "source": "default"
+          },
+          "experimental-shutdown-wrong-funding": {
+            "set": false,
+            "source": "default"
+          },
+          "experimental-splicing": {
+            "set": false,
+            "source": "default"
+          },
+          "exposesecret-passphrase": {
+            "value_str": "...",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/exposesecret"
+          },
+          "fee-base": {
+            "value_int": 1,
+            "source": "default"
+          },
+          "fee-per-satoshi": {
+            "value_int": 10,
+            "source": "default"
+          },
+          "fetchinvoice-noconnect": {
+            "set": false,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/offers"
+          },
+          "funder-fund-probability": {
+            "value_int": 100,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-fuzz-percent": {
+            "value_int": 0,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-lease-requests-only": {
+            "value_bool": true,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-max-their-funding": {
+            "value_str": "4294967295sat",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-min-their-funding": {
+            "value_str": "10000sat",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-per-channel-max": {
+            "value_str": "4294967295sat",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-per-channel-min": {
+            "value_str": "10000sat",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-policy": {
+            "value_str": "fixed",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-policy-mod": {
+            "value_str": "0",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funder-reserve-tank": {
+            "value_str": "0sat",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/funder"
+          },
+          "funding-confirms": {
+            "value_int": 1,
+            "source": "default"
+          },
+          "grpc-host": {
+            "value_str": "127.0.0.1",
+            "source": "default",
+            "plugin": "/root/lightning/plugins/cln-grpc"
+          },
+          "grpc-msg-buffer-size": {
+            "value_int": 1024,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/cln-grpc"
+          },
+          "grpc-port": {
+            "value_int": 9736,
+            "source": "cmdline",
+            "plugin": "/root/lightning/plugins/cln-grpc"
+          },
+          "htlc-maximum-msat": {
+            "value_msat": 18446744073709552000,
+            "source": "default"
+          },
+          "htlc-minimum-msat": {
+            "value_msat": 0,
+            "source": "default"
+          },
+          "i-promise-to-fix-broken-api-user": {
+            "values_str": [],
+            "sources": []
+          },
+          "ignore-fee-limits": {
+            "value_bool": false,
+            "source": "cmdline"
+          },
+          "important-plugin": {
+            "values_str": [],
+            "sources": []
+          },
+          "invoices-onchain-fallback": {
+            "set": false,
+            "source": "default"
+          },
+          "lightning-dir": {
+            "value_str": "/tmp/.lightning/",
+            "source": "cmdline"
+          },
+          "log-file": {
+            "values_str": [
+              "-",
+              "/tmp/.lightning/log"
+            ],
+            "sources": [
+              "cmdline",
+              "cmdline"
+            ]
+          },
+          "log-level": {
+            "value_str": "debug",
+            "source": "cmdline"
+          },
+          "log-prefix": {
+            "value_str": "lightningd-2 ",
+            "source": "cmdline"
+          },
+          "log-timestamps": {
+            "value_bool": true,
+            "source": "default"
+          },
+          "mainnet": {
+            "set": false,
+            "source": "default"
+          },
+          "max-concurrent-htlcs": {
+            "value_int": 483,
+            "source": "default"
+          },
+          "max-dust-htlc-exposure-msat": {
+            "value_msat": 50000000,
+            "source": "default"
+          },
+          "min-capacity-sat": {
+            "value_int": 500000,
+            "source": "/tmp/.lightning/regtest/config.setconfig:3",
+            "dynamic": true
+          },
+          "min-emergency-msat": {
+            "value_msat": 25000000,
+            "source": "default"
+          },
+          "network": {
+            "value_str": "regtest",
+            "source": "cmdline"
+          },
+          "offline": {
+            "set": false,
+            "source": "default"
+          },
+          "pid-file": {
+            "value_str": "/tmp/.lightning/lightningd-regtest.pid",
+            "source": "default"
+          },
+          "plugin": {
+            "values_str": [],
+            "sources": []
+          },
+          "plugin-dir": {
+            "values_str": [],
+            "sources": []
+          },
+          "regtest": {
+            "set": false,
+            "source": "default"
+          },
+          "renepay-debug-mcf": {
+            "set": false,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/cln-renepay"
+          },
+          "renepay-debug-payflow": {
+            "set": false,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/cln-renepay"
+          },
+          "require-confirmed-inputs": {
+            "value_bool": false,
+            "source": "default"
+          },
+          "rescan": {
+            "value_int": 1,
+            "source": "cmdline"
+          },
+          "rgb": {
+            "value_str": "022d22",
+            "source": "default"
+          },
+          "rpc-file": {
+            "value_str": "lightning-rpc",
+            "source": "default"
+          },
+          "rpc-file-mode": {
+            "value_str": "0600",
+            "source": "default"
+          },
+          "signet": {
+            "set": false,
+            "source": "default"
+          },
+          "subdaemon": {
+            "values_str": [],
+            "sources": []
+          },
+          "testnet": {
+            "set": false,
+            "source": "default"
+          },
+          "testnet4": {
+            "set": false,
+            "source": "default"
+          },
+          "watchtime-blocks": {
+            "value_int": 5,
+            "source": "cmdline"
+          },
+          "xpay-handle-pay": {
+            "value_bool": false,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/cln-xpay",
+            "dynamic": true
+          },
+          "xpay-slow-mode": {
+            "value_bool": false,
+            "source": "default",
+            "plugin": "/root/lightning/plugins/cln-xpay",
+            "dynamic": true
+          }
+        }
+      }
+    }
+  ]
+}
