@@ -1,0 +1,696 @@
+diff --git a/bitcoin/block.c b/bitcoin/block.c
+index 6838f2c39..c9aee9bd9 100644
+--- a/bitcoin/block.c
++++ b/bitcoin/block.c
+@@ -5,6 +5,7 @@
+ #include <ccan/mem/mem.h>
+ #include <ccan/str/hex/hex.h>
+ #include <common/utils.h>
++#include <wire/wire.h>
+ 
+ /* Sets *cursor to NULL and returns NULL when a pull fails. */
+ static const u8 *pull(const u8 **cursor, size_t *max, void *copy, size_t n)
+@@ -42,7 +43,7 @@ static u64 pull_varint(const u8 **cursor, size_t *max)
+ 	size_t len;
+ 
+ 	len = varint_get(*cursor, *max, &ret);
+-	if (len == 0) {
++	if (len == 0 || len != varint_size(ret)) {
+ 		*cursor = NULL;
+ 		*max = 0;
+ 		return 0;
+@@ -145,6 +146,7 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 	size_t len, i, num, templen;
+ 	struct sha256_ctx shactx;
+ 	bool is_dynafed;
++	bool is_btg;
+ 	u32 height;
+ 
+ 	if (hexlen && hex[hexlen-1] == '\n')
+@@ -160,6 +162,7 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 		return tal_free(b);
+ 
+ 	sha256_init(&shactx);
++	is_btg = chainparams->btg_forkid != 0;
+ 
+ 	b->hdr.version = pull_le32(&p, &len);
+ 	sha256_le32(&shactx, b->hdr.version);
+@@ -170,6 +173,20 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 	pull(&p, &len, &b->hdr.merkle_hash, sizeof(b->hdr.merkle_hash));
+ 	sha256_update(&shactx, &b->hdr.merkle_hash, sizeof(b->hdr.merkle_hash));
+ 
++	if (is_btg) {
++		b->hdr.btg_height = cpu_to_le32(pull_le32(&p, &len));
++		/* Reserved words are canonical zero in BTG's extended block header. */
++		pull(&p, &len, b->hdr.btg_reserved, sizeof(b->hdr.btg_reserved));
++		if (!p)
++			return tal_free(b);
++		if (le32_to_cpu(b->hdr.btg_height) < 2000) {
++			for (size_t r = 0; r < sizeof(b->hdr.btg_reserved); r++) {
++				if (b->hdr.btg_reserved[r] != 0)
++					return tal_free(b);
++			}
++		}
++	}
++
+ 	b->hdr.timestamp = pull_le32(&p, &len);
+ 	sha256_le32(&shactx, b->hdr.timestamp);
+ 
+@@ -202,14 +219,52 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 
+ 		b->hdr.nonce = pull_le32(&p, &len);
+ 		sha256_le32(&shactx, b->hdr.nonce);
++		if (is_btg) {
++			pull(&p, &len, b->hdr.btg_nonce_high, sizeof(b->hdr.btg_nonce_high));
++			if (!p)
++				return tal_free(b);
++			size_t ext_prefix_len = p - linear_tx;
++			u64 solution_len = pull_varint(&p, &len);
++			u32 btg_height = le32_to_cpu(b->hdr.btg_height);
++			if (!p || solution_len > 1344 || solution_len > len)
++				return tal_free(b);
++			if (btg_height < 2000) {
++				for (size_t n = 0; n < sizeof(b->hdr.btg_nonce_high); n++) {
++					if (b->hdr.btg_nonce_high[n] != 0)
++						return tal_free(b);
++				}
++				if (solution_len != 0)
++					return tal_free(b);
++			} else if ((btg_height == 2000 && solution_len != 36) ||
++				   (btg_height >= 2001 && solution_len != 68)) {
++				return tal_free(b);
++			}
++			b->hdr.btg_solution_size = cpu_to_le32(solution_len);
++			if (le32_to_cpu(b->hdr.btg_height) >= 2000) {
++				/* Post-fork BTG block IDs cover the canonical extended header. */
++				sha256_init(&shactx);
++				sha256_update(&shactx, linear_tx, ext_prefix_len);
++				u8 compact[VARINT_MAX_LEN];
++				size_t compact_len = varint_put(compact, solution_len);
++				sha256_update(&shactx, compact, compact_len);
++				sha256_update(&shactx, p, solution_len);
++			}
++			pull(&p, &len, NULL, solution_len);
++		}
+ 	}
++	if (!p)
++		return tal_free(b);
+ 	sha256_double_done(&shactx, &b->hdr.hash.shad);
+ 
+ 	num = pull_varint(&p, &len);
++	if (!p || num == 0 || num > len || num > 1000000)
++		return tal_free(b);
+ 	b->tx = tal_arr(b, struct bitcoin_tx *, num);
+ 	b->txids = tal_arr(b, struct bitcoin_txid, num);
+ 	for (i = 0; i < num; i++) {
+ 		b->tx[i] = pull_bitcoin_tx_only(b->tx, &p, &len);
++		if (!b->tx[i])
++			return tal_free(b);
+ 		b->tx[i]->chainparams = chainparams;
+ 		bitcoin_txid(b->tx[i], &b->txids[i]);
+ 	}
+@@ -265,15 +320,42 @@ void towire_bitcoin_blkid(u8 **pptr, const struct bitcoin_blkid *blkid)
+ }
+ 
+ 
++/* A stable internal discriminator for BTG regtest. This preserves the
++ * existing 32-byte internal wire format while the user-visible BOLT genesis
++ * remains shared with Bitcoin regtest. */
++static const u8 btg_regtest_wire_id[32] = {
++	0x42, 0x54, 0x47, 0x2d, 0x52, 0x45, 0x47, 0x54,
++	0x45, 0x53, 0x54, 0x2d, 0x43, 0x4c, 0x4e, 0x2d,
++	0x49, 0x44, 0x2d, 0x56, 0x31, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
++};
++
+ void towire_chainparams(u8 **cursor, const struct chainparams *chainparams)
+ {
++	if (chainparams->btg_forkid) {
++		towire_u8_array(cursor, btg_regtest_wire_id, sizeof(btg_regtest_wire_id));
++		return;
++	}
+ 	towire_bitcoin_blkid(cursor, &chainparams->genesis_blockhash);
+ }
+ 
+ void fromwire_chainparams(const u8 **cursor, size_t *max,
+ 			  const struct chainparams **chainparams)
+ {
+-	struct bitcoin_blkid genesis;
+-	fromwire_bitcoin_blkid(cursor, max, &genesis);
+-	*chainparams = chainparams_by_chainhash(&genesis);
++	struct bitcoin_blkid wire_id;
++	fromwire_bitcoin_blkid(cursor, max, &wire_id);
++	if (!*cursor) {
++		*chainparams = NULL;
++		return;
++	}
++	if (memcmp(wire_id.shad.sha.u.u8, btg_regtest_wire_id,
++		   sizeof(btg_regtest_wire_id)) == 0) {
++		*chainparams = chainparams_for_network("btg-regtest");
++		return;
++	}
++	*chainparams = chainparams_by_chainhash(&wire_id);
++	if (!*chainparams) {
++		*cursor = NULL;
++		*max = 0;
++	}
+ }
+diff --git a/bitcoin/block.h b/bitcoin/block.h
+index 8a945ca46..4d2d5103c 100644
+--- a/bitcoin/block.h
++++ b/bitcoin/block.h
+@@ -26,6 +26,11 @@ struct bitcoin_block_hdr {
+ 	le32 timestamp;
+ 	le32 target;
+ 	le32 nonce;
++	/* BTG RPC/block wire metadata; zero for Bitcoin and Elements. */
++	le32 btg_height;
++	u8 btg_reserved[28];
++	u8 btg_nonce_high[28];
++	le32 btg_solution_size;
+ 	struct bitcoin_blkid hash;
+ };
+ 
+diff --git a/bitcoin/chainparams.c b/bitcoin/chainparams.c
+index 9ce3b0520..0f1fcb656 100644
+--- a/bitcoin/chainparams.c
++++ b/bitcoin/chainparams.c
+@@ -2,6 +2,7 @@
+ #include <assert.h>
+ #include <bitcoin/chainparams.h>
+ #include <ccan/array_size/array_size.h>
++#include <common/utils.h>
+ #include <ccan/tal/str/str.h>
+ 
+ /* Version codes for BIP32 extended keys in libwally-core.
+@@ -85,6 +86,34 @@ const struct chainparams networks[] = {
+      .bip32_key_version = {.bip32_pubkey_version = BIP32_VER_TEST_PUBLIC,
+ 			   .bip32_privkey_version = BIP32_VER_TEST_PRIVATE},
+      .is_elements = false},
++    {.network_name = "btg-regtest",
++     .onchain_hrp = "btgrt",
++     .lightning_hrp = "btgrt",
++     .bip70_name = "regtest",
++     /* BTG regtest shares Bitcoin regtest's genesis/BOLT chain hash. */
++     .genesis_blockhash = {{{.u.u8 = {0x06, 0x22, 0x6e, 0x46, 0x11, 0x1a, 0x0b,
++				      0x59, 0xca, 0xaf, 0x12, 0x60, 0x43, 0xeb,
++				      0x5b, 0xbf, 0x28, 0xc3, 0x4f, 0x3a, 0x5e,
++				      0x33, 0x2a, 0x1f, 0xc7, 0xb2, 0xb7, 0x3c,
++				      0xf1, 0x88, 0x91, 0x0f}}}},
++     .rpc_port = 18443,
++     .ln_port = 29846,
++     .cli = "bitcoin-cli",
++     .cli_args = "-regtest",
++     .cli_min_supported_version = 310100,
++     .dust_limit = { 546 },
++     .max_funding = AMOUNT_SAT_INIT((1 << 24) - 1),
++     .max_payment = AMOUNT_MSAT_INIT(0xFFFFFFFFULL),
++     .max_supply = AMOUNT_SAT_INIT(2100000000000000),
++     .when_lightning_became_cool = 1,
++     .p2pkh_version = 111,
++     .p2sh_version = 196,
++     .btg_forkid = 79,
++     .testnet = true,
++     .fee_asset_tag = NULL,
++     .bip32_key_version = {.bip32_pubkey_version = BIP32_VER_TEST_PUBLIC,
++			   .bip32_privkey_version = BIP32_VER_TEST_PRIVATE},
++     .is_elements = false},
+     {.network_name = "signet",
+      .onchain_hrp = "tb",
+      .lightning_hrp = "tbs",
+@@ -226,6 +255,11 @@ const struct chainparams *chainparams_for_network(const char *network_name)
+ 
+ const struct chainparams *chainparams_by_chainhash(const struct bitcoin_blkid *chain_hash)
+ {
++	/* The BOLT chain hash can be shared (BTG regtest and Bitcoin regtest).
++	 * Prefer the explicitly selected network when it matches. */
++	if (chainparams &&
++	    bitcoin_blkid_eq(chain_hash, &chainparams->genesis_blockhash))
++		return chainparams;
+ 	for (size_t i = 0; i < ARRAY_SIZE(networks); i++) {
+ 		if (bitcoin_blkid_eq(chain_hash, &networks[i].genesis_blockhash)) {
+ 			return &networks[i];
+diff --git a/bitcoin/chainparams.h b/bitcoin/chainparams.h
+index 05794f5c1..564a93b85 100644
+--- a/bitcoin/chainparams.h
++++ b/bitcoin/chainparams.h
+@@ -44,6 +44,8 @@ struct chainparams {
+ 	const u32 when_lightning_became_cool;
+ 	const u8 p2pkh_version;
+ 	const u8 p2sh_version;
++	/* BTG signature-hash ForkID (0 on non-BTG chains). */
++	const u32 btg_forkid;
+ 
+ 	/* Whether this is a test network or not */
+ 	const bool testnet;
+diff --git a/bitcoin/test/fixtures/regtest-block-1999.hex b/bitcoin/test/fixtures/regtest-block-1999.hex
+new file mode 100755
+index 000000000..a4c816375
+--- /dev/null
++++ b/bitcoin/test/fixtures/regtest-block-1999.hex
+@@ -0,0 +1 @@
++000000201a3acc15f8d6492da2dd040366349f91c837e0576b29ef9b623e050f1981a70b99f918c2b5cfb187d79955d6a61202d778e0dd46717de40bce31439692efcbadcf07000000000000000000000000000000000000000000000000000000000000b4d8c76affff7f2001000000000000000000000000000000000000000000000000000000000000000001020000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff0502cf070101ffffffff022f500900000000001976a9142b4569203694fc997e13f2c0a1383b9e16c77a0d88ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf90120000000000000000000000000000000000000000000000000000000000000000000000000
+diff --git a/bitcoin/test/fixtures/regtest-block-2000.hex b/bitcoin/test/fixtures/regtest-block-2000.hex
+new file mode 100755
+index 000000000..00cbea690
+--- /dev/null
++++ b/bitcoin/test/fixtures/regtest-block-2000.hex
+@@ -0,0 +1 @@
++00000020a79e48e943bd7d3e30fad6fab7e307c27aa33e367a1dd0ad3022ec451baeca7e562e9ca70e995b9204e5949cccc853c754512a8adebe2273df74a41258c5222ed007000000000000000000000000000000000000000000000000000000000000927bed6affff7f200500a989022f648c4a05b29f55d7aec1a8dc8e6f8c8b133f9761b36ff89c00002405424cea5695edf7510c314b32a25c0ac1ee11dfc6b558bcfa8f4f2b461ef215dcb9e9f201020000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff0402d00700feffffff022f500900000000001976a9142b4569203694fc997e13f2c0a1383b9e16c77a0d88ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf901200000000000000000000000000000000000000000000000000000000000000000cf070000
+diff --git a/bitcoin/test/fixtures/regtest-block-2001.hex b/bitcoin/test/fixtures/regtest-block-2001.hex
+new file mode 100755
+index 000000000..50fa2f712
+--- /dev/null
++++ b/bitcoin/test/fixtures/regtest-block-2001.hex
+@@ -0,0 +1 @@
++00000020bd4db5a9533f3151765de9715cb399a8287540fc794ccf58291a5bd8365c6845a19d2122d4dd63f690abd89ba194b031a06dcb836f0eee999152fb914687df6ed107000000000000000000000000000000000000000000000000000000000000927bed6affff7f200100f0675b6f36a386a075622a4217269e62ef36e23b0f8556fea1a3fb4300004402e4e82409fb259ad2b9b66c9d2773da913802c93f903a6e5b13f2260fc3c773e47a0519dd0626b2dc3754239f32ce6815f6b51b1fa68b1d469ce6b45203c29d74b1c2e502020000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff0402d10700feffffff022f500900000000001976a9142b4569203694fc997e13f2c0a1383b9e16c77a0d88ac0000000000000000266a24aa21a9edd841403a85eb406f9b99c44dba260163c9727c0c11d522bc825b24d15987bafd01200000000000000000000000000000000000000000000000000000000000000000d0070000020000000128394022bf44bff30d7399cb5a16e3b94fed67dc174c2e1d77df91bad5a51cb3000000006a47304402200a5aa1b7f257faacc106f6f64395f1ae0d69c715cf7d4e3e7648a246b451a4810220511b488368ae3cc0a558b0029a134d26a69a53e4402534ad2f81850be5c6257441210227d85ba011276cf25b51df6a188b75e604b38770a462b2d0e9fb2fc839ef5d3ffdffffff01f0ca052a010000001976a9142b4569203694fc997e13f2c0a1383b9e16c77a0d88ac00000000
+diff --git a/bitcoin/test/run-bitcoin_block_from_hex.c b/bitcoin/test/run-bitcoin_block_from_hex.c
+index 94b26ad5d..d5779b31b 100644
+--- a/bitcoin/test/run-bitcoin_block_from_hex.c
++++ b/bitcoin/test/run-bitcoin_block_from_hex.c
+@@ -7,6 +7,7 @@
+ #include "../varint.c"
+ #include <assert.h>
+ #include <common/setup.h>
++#include <ccan/tal/grab_file/grab_file.h>
+ #include <stdio.h>
+ 
+ /* AUTOGENERATED MOCKS START */
+@@ -103,6 +104,86 @@ int main(int argc, const char *argv[])
+ 	assert(bitcoin_txid_eq(&txid, &expected_txid));
+ 
+ 	tal_free(b);
++
++	/* BTG regtest shares the BOLT genesis with Bitcoin regtest, so its
++	 * internal identity must survive an explicit chainparams wire roundtrip. */
++	const struct chainparams *btc_regtest = chainparams_for_network("regtest");
++	chainparams = btc_regtest;
++	assert(chainparams_by_chainhash(&btc_regtest->genesis_blockhash) == btc_regtest);
++	u8 *old_wire = tal_arr(NULL, u8, 0);
++	towire_chainparams(&old_wire, btc_regtest);
++	assert(tal_count(old_wire) == sizeof(struct bitcoin_blkid));
++	assert(memcmp(old_wire, btc_regtest->genesis_blockhash.shad.sha.u.u8,
++		      sizeof(struct bitcoin_blkid)) == 0);
++	const u8 *old_cursor = old_wire;
++	size_t old_max = tal_count(old_wire);
++	const struct chainparams *old_decoded;
++	fromwire_chainparams(&old_cursor, &old_max, &old_decoded);
++	assert(old_cursor && old_max == 0 && old_decoded == btc_regtest);
++	tal_free(old_wire);
++
++	const struct chainparams *btg = chainparams_for_network("btg-regtest");
++	assert(btg && btg->btg_forkid == 79);
++	chainparams = btg;
++	assert(chainparams_by_chainhash(&btg->genesis_blockhash) == btg);
++	assert(streq(btg->onchain_hrp, "btgrt"));
++	assert(streq(btg->lightning_hrp, "btgrt"));
++	u8 *wire = tal_arr(NULL, u8, 0);
++	towire_chainparams(&wire, btg);
++	const u8 *cursor = wire;
++	size_t max = tal_count(wire);
++	const struct chainparams *decoded;
++	fromwire_chainparams(&cursor, &max, &decoded);
++	assert(cursor && max == 0 && decoded == btg);
++	assert(tal_count(wire) == sizeof(struct bitcoin_blkid));
++	assert(memcmp(wire, btg->genesis_blockhash.shad.sha.u.u8,
++		      sizeof(struct bitcoin_blkid)) != 0);
++	tal_free(wire);
++
++	/* Raw RPC blocks retained from evidence/core/core-env-linux-01. */
++	const char *fixture_names[] = {
++		"bitcoin/test/fixtures/regtest-block-1999.hex",
++		"bitcoin/test/fixtures/regtest-block-2000.hex",
++		"bitcoin/test/fixtures/regtest-block-2001.hex",
++	};
++	const char *expected_hashes[] = {
++		"7ecaae1b45ec2230add01d7a363ea37ac207e3b7fad6fa303e7dbd43e9489ea7",
++		"45685c36d85b1a2958cf4c79fc407528a899b35c71e95d7651313f53a9b54dbd",
++		"17e023298954e528adb41eecdf18640aeff1f61cccd010376ae5aae143211a3a",
++	};
++	const u32 expected_heights[] = {1999, 2000, 2001};
++	const u32 expected_solution_sizes[] = {0, 36, 68};
++	chainparams = btg;
++	for (size_t i = 0; i < ARRAY_SIZE(fixture_names); i++) {
++		char *fixture = grab_file_str(NULL, fixture_names[i]);
++		assert(fixture);
++		b = bitcoin_block_from_hex(NULL, btg, fixture, strlen(fixture));
++		assert(b);
++		assert(le32_to_cpu(b->hdr.btg_height) == expected_heights[i]);
++		assert(le32_to_cpu(b->hdr.btg_solution_size) == expected_solution_sizes[i]);
++		bitcoin_blkid_from_hex(expected_hashes[i], strlen(expected_hashes[i]), &prev);
++		assert(bitcoin_blkid_eq(&prev, &b->hdr.hash));
++		tal_free(b);
++		if (i == 0) {
++			/* The extended solution length is canonical and bounded before parsing. */
++			char *bad = tal_strdup(NULL, fixture);
++			bad[280] = 'f'; bad[281] = 'd';
++			bad[282] = '0'; bad[283] = '0'; bad[284] = '0'; bad[285] = '0';
++			assert(!bitcoin_block_from_hex(NULL, btg, bad, strlen(bad)));
++			tal_free(bad);
++			bad = tal_strdup(NULL, fixture);
++			bad[224] = '0'; bad[225] = '1';
++			assert(!bitcoin_block_from_hex(NULL, btg, bad, strlen(bad)));
++			tal_free(bad);
++			bad = tal_strdup(NULL, fixture);
++			bad[144] = '0'; bad[145] = '1';
++			assert(!bitcoin_block_from_hex(NULL, btg, bad, strlen(bad)));
++			tal_free(bad);
++			assert(!bitcoin_block_from_hex(NULL, btg, fixture, strlen(fixture) - 3));
++		}
++		tal_free(fixture);
++	}
++
+ 	common_shutdown();
+ 	return 0;
+ }
+diff --git a/lightningd/bitcoind.c b/lightningd/bitcoind.c
+index 317180e85..eb3fda6b5 100644
+--- a/lightningd/bitcoind.c
++++ b/lightningd/bitcoind.c
+@@ -441,7 +441,7 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
+ 			     struct getrawblockbyheight_call *call)
+ {
+ 	const jsmntok_t *resulttok;
+-	const char *block_str, *err;
++	const char *block_str, *blockhash_str, *err;
+ 	struct bitcoin_blkid blkid;
+ 	struct bitcoin_block *blk;
+ 	const tal_t *ctx;
+@@ -464,12 +464,16 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
+ 	}
+ 
+ 	err = json_scan(tmpctx, buf, resulttok, "{blockhash:%,block:%}",
+-			JSON_SCAN(json_to_sha256, &blkid.shad.sha),
++			JSON_SCAN_TAL(tmpctx, json_strdup, &blockhash_str),
+ 			JSON_SCAN_TAL(tmpctx, json_strdup, &block_str));
+ 	if (err)
+ 		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
+ 				     "getrawblockbyheight",
+ 				     "bad 'result' field: %s", err);
++	if (!bitcoin_blkid_from_hex(blockhash_str, strlen(blockhash_str), &blkid))
++		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
++				     "getrawblockbyheight",
++				     "bad 'blockhash' encoding");
+ 
+ 	blk = bitcoin_block_from_hex(tmpctx, chainparams, block_str,
+ 				     strlen(block_str));
+@@ -477,6 +481,12 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
+ 		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
+ 				     "getrawblockbyheight",
+ 				     "bad block");
++	if (chainparams->btg_forkid &&
++	    (le32_to_cpu(blk->hdr.btg_height) != call->height ||
++	     !bitcoin_blkid_eq(&blkid, &blk->hdr.hash)))
++		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
++				     "getrawblockbyheight",
++				     "BTG block height or computed hash does not match RPC metadata");
+ 
+ 	call->cb(call->bitcoind, call->height, &blkid, blk, call->cb_arg);
+ 
+diff --git a/lightningd/options.c b/lightningd/options.c
+index c6a9f486e..2e70400b2 100644
+--- a/lightningd/options.c
++++ b/lightningd/options.c
+@@ -706,6 +706,8 @@ static char *opt_force_channel_secrets(const char *optarg,
+ static char *opt_force_featureset(const char *optarg,
+ 				  struct lightningd *ld)
+ {
++	if (chainparams->btg_forkid)
++		return "--force-features is not supported for btg-regtest";
+ 	char **parts = tal_strsplit(tmpctx, optarg, "/", STR_EMPTY_OK);
+ 	if (tal_count(parts) != NUM_FEATURE_PLACE + 1) {
+ 		if (!strstarts(optarg, "-") && !strstarts(optarg, "+"))
+@@ -775,6 +777,8 @@ static char *opt_set_crash_timeout(const char *arg, struct lightningd *ld)
+ 	return NULL;
+ }
+ 
++static char *opt_set_any_channel_type(void *arg);
++
+ static void dev_register_opts(struct lightningd *ld)
+ {
+ 	/* We might want to debug plugins, which are started before normal
+@@ -906,7 +910,7 @@ static void dev_register_opts(struct lightningd *ld)
+ 		       &ld->config.allowdustreserve,
+ 		       "If true, we allow the `fundchannel` RPC command and the `openchannel` plugin hook to set a reserve that is below the dust limit.");
+ 	clnopt_noarg("--dev-any-channel-type", OPT_DEV,
+-		     opt_set_bool,
++		     opt_set_any_channel_type,
+ 		     &ld->dev_any_channel_type,
+ 		     "Allow sending any channel type, and accept any");
+ 	clnopt_noarg("--dev-allow-shutdown-destination-change", OPT_DEV,
+@@ -1247,8 +1251,18 @@ static char *opt_set_wumbo(struct lightningd *ld)
+ 	return NULL;
+ }
+ 
++static char *opt_set_any_channel_type(void *arg)
++{
++	bool *dev_any_channel_type = arg;
++	if (chainparams->btg_forkid)
++		return "--dev-any-channel-type is not supported for btg-regtest";
++	return opt_set_bool(dev_any_channel_type);
++}
++
+ static char *opt_set_dual_fund(struct lightningd *ld)
+ {
++	if (chainparams->btg_forkid)
++		return "dual funding is not qualified for btg-regtest";
+ 	/* Dual funding implies static remotkey */
+ 	feature_set_or(ld->our_features,
+ 		       take(feature_set_for_feature(NULL,
+@@ -1261,6 +1275,8 @@ static char *opt_set_dual_fund(struct lightningd *ld)
+ 
+ static char *opt_set_splicing(struct lightningd *ld)
+ {
++	if (chainparams->btg_forkid)
++		return "splicing is not qualified for btg-regtest";
+ 	/* Show deprecation warning */
+ 	if (!opt_deprecated_ok(ld, "experimental_splicing", NULL,
+ 			       "v26.04", "v27.04"))
+@@ -1866,6 +1882,27 @@ void handle_early_opts(struct lightningd *ld, int argc, char *argv[])
+ 	else
+ 		ld->config = mainnet_config;
+ 
++	/* BTG regtest has no qualified public peer discovery or channel peers. */
++	if (chainparams->btg_forkid) {
++		ld->config.use_dns = false;
++		ld->config.ip_discovery = OPT_AUTOBOOL_FALSE;
++	}
++
++	/* These capabilities have not been qualified for BTG regtest. */
++	if (chainparams->btg_forkid) {
++		static const u32 unsupported[] = {
++			OPTIONAL_FEATURE(OPT_ZEROCONF),
++			OPTIONAL_FEATURE(OPT_SHUTDOWN_ANYSEGWIT),
++			OPTIONAL_FEATURE(OPT_ANCHOR_OUTPUTS_DEPRECATED),
++			OPTIONAL_FEATURE(OPT_ANCHORS_ZERO_FEE_HTLC_TX),
++			OPTIONAL_FEATURE(OPT_SPLICE),
++			OPTIONAL_FEATURE(OPT_DUAL_FUND),
++		};
++		for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++)
++			feature_set_sub(ld->our_features,
++					feature_set_for_feature(tmpctx, unsupported[i]));
++	}
++
+ 	/* No anchors if we're elements */
+ 	if (chainparams->is_elements) {
+ 		feature_set_sub(ld->our_features,
+@@ -1874,7 +1911,7 @@ void handle_early_opts(struct lightningd *ld, int argc, char *argv[])
+ 	}
+ 
+ 	/* Set the ln_port given from chainparams */
+-	ld->config.ip_discovery_port = chainparams->ln_port;
++	ld->config.ip_discovery_port = chainparams->btg_forkid ? 0 : chainparams->ln_port;
+ 
+ 	/* Now we can initialize wallet_dsn */
+ 	ld->wallet_dsn = tal_fmt(ld, "sqlite3://%s/lightningd.sqlite3",
+diff --git a/lightningd/plugin.c b/lightningd/plugin.c
+index c1b330cec..38a2a8792 100644
+--- a/lightningd/plugin.c
++++ b/lightningd/plugin.c
+@@ -1749,6 +1749,10 @@ static const char *plugin_parse_getmanifest_response(const char *buffer,
+ 				    buffer + featurestok->start);
+ 		}
+ 
++		if (chainparams->btg_forkid && have_featurebits)
++			return tal_fmt(plugin,
++				    "custom featurebits are disabled for btg-regtest");
++
+ 		if (!feature_set_or(ld->our_features, fset)) {
+ 			return tal_fmt(plugin,
+ 				    "Custom featurebits already present");
+diff --git a/plugins/bcli.c b/plugins/bcli.c
+index 0685df137..39c69a93b 100644
+--- a/plugins/bcli.c
++++ b/plugins/bcli.c
+@@ -8,6 +8,8 @@
+ #include <common/json_param.h>
+ #include <common/json_stream.h>
+ #include <common/memleak.h>
++#include <bitcoin/block.h>
++#include <ccan/str/hex/hex.h>
+ #include <errno.h>
+ #include <inttypes.h>
+ #include <plugins/libplugin.h>
+@@ -31,6 +33,7 @@ struct bitcoind {
+ 
+ 	/* bitcoind's version, used for compatibility checks. */
+ 	u32 version;
++	char *subversion;
+ 
+ 	/* How long to keep trying to contact bitcoind
+ 	 * before fatally exiting. */
+@@ -93,6 +96,9 @@ static const char **gather_argsv(const tal_t *ctx, const char ***stdinargs, cons
+ 	if (bitcoind->rpcconnect)
+ 		add_arg(&args,
+ 			tal_fmt(args, "-rpcconnect=%s", bitcoind->rpcconnect));
++	else if (chainparams->btg_forkid)
++		/* Do not inherit rpcconnect from bitcoind.conf for this private chain. */
++		add_arg(&args, "-rpcconnect=127.0.0.1");
+ 	if (bitcoind->rpcport)
+ 		add_arg(&args,
+ 			tal_fmt(args, "-rpcport=%s", bitcoind->rpcport));
+@@ -403,7 +409,8 @@ static struct command_result *getrawblockbyheight(struct command *cmd,
+ 		}
+ 
+ 		/* Try fetching from peers if bitcoind >= 23.0.0 */
+-		if (bitcoind->version >= BITCOIND_VERSION_GETBLOCKFROMPEER) {
++		if (!chainparams->btg_forkid &&
++		    bitcoind->version >= BITCOIND_VERSION_GETBLOCKFROMPEER) {
+ 			if (!peers)
+ 				peers = get_fullnode_peers(cmd, cmd);
+ 
+@@ -485,6 +492,9 @@ static struct command_result *getchaininfo(struct command *cmd,
+ 	if (err)
+ 		return command_err(cmd, res, tal_fmt(tmpctx, "bad JSON: %s", err));
+ 
++	if (chainparams->btg_forkid && blocks < 2001)
++		return command_err(cmd, res, "BTG backend tip is below the qualified post-fork boundary");
++
+ 	if (bitcoind->dev_ignore_ibd)
+ 		ibd = false;
+ 
+@@ -761,9 +771,10 @@ static void parse_getnetworkinfo_result(struct plugin *p, const char *buf)
+ 			   buf);
+ 
+ 	/* Check that we have a fully-featured `estimatesmartfee`. */
+-	err = json_scan(tmpctx, buf, result, "{version:%,localrelay:%}",
++	err = json_scan(tmpctx, buf, result, "{version:%,localrelay:%,subversion:%}",
+ 			JSON_SCAN(json_to_u32, &bitcoind->version),
+-			JSON_SCAN(json_to_bool, &tx_relay));
++			JSON_SCAN(json_to_bool, &tx_relay),
++			JSON_SCAN_TAL(bitcoind, json_strdup, &bitcoind->subversion));
+ 	if (err)
+ 		plugin_err(p, "%s.  Got '%.*s'. Can not"
+ 			   " continue without proceeding to sanity checks.",
+@@ -783,11 +794,89 @@ static void parse_getnetworkinfo_result(struct plugin *p, const char *buf)
+ 	tal_free(result);
+ }
+ 
++static struct bcli_result *btg_rpc(struct plugin *p, const char *method,
++				   const char *arg, const char *arg2)
++{
++	const char **args = gather_args(bitcoind, NULL, method, arg, arg2, NULL);
++	struct bcli_result *res = execute_bitcoin_cli(bitcoind, p, args, NULL);
++	tal_free(args);
++	if (res->exitstatus != 0)
++		plugin_err(p, "BTG backend qualification RPC '%s' failed: %s",
++			   method, res->output);
++	return res;
++}
++
++/* Refuse the shared Bitcoin regtest backend unless it proves the BTG chain,
++ * ForkID boundary and extended block codec that this network requires. */
++static void verify_btg_backend(struct plugin *p)
++{
++	struct bcli_result *res;
++	const jsmntok_t *tokens;
++	const char *chain, *err;
++	u32 blocks;
++	const char *hashes[3];
++	char *hash_storage[3];
++	const u32 heights[] = {0, 2000, 2001};
++	const u32 solution_sizes[] = {0, 36, 68};
++	char expected_genesis[hex_str_size(sizeof(struct bitcoin_blkid))];
++
++	res = btg_rpc(p, "getblockchaininfo", NULL, NULL);
++	tokens = json_parse_simple(res->output, res->output, res->output_len);
++	if (!tokens)
++		plugin_err(p, "BTG backend returned invalid getblockchaininfo JSON");
++	err = json_scan(tmpctx, res->output, tokens, "{chain:%,blocks:%}",
++			JSON_SCAN_TAL(tmpctx, json_strdup, &chain),
++			JSON_SCAN(json_to_u32, &blocks));
++	if (err || !streq(chain, "regtest") || blocks < 2001)
++		plugin_err(p, "btg-regtest requires a regtest Core chain at height 2001 or later");
++	tal_free(tokens);
++	tal_free(res);
++
++	bitcoin_blkid_to_hex(&chainparams->genesis_blockhash, expected_genesis,
++			     sizeof(expected_genesis));
++	for (size_t i = 0; i < ARRAY_SIZE(heights); i++) {
++		char height_arg[12];
++		snprintf(height_arg, sizeof(height_arg), "%u", heights[i]);
++		res = btg_rpc(p, "getblockhash", height_arg, NULL);
++		res->output[strcspn(res->output, "\r\n")] = '\0';
++		hash_storage[i] = tal_strdup(tmpctx, res->output);
++		tal_free(res);
++		hashes[i] = hash_storage[i];
++		if (i == 0 && !streq(hashes[i], expected_genesis))
++			plugin_err(p, "btg-regtest Core genesis does not match the configured BTG regtest identity");
++	}
++
++	for (size_t i = 1; i < ARRAY_SIZE(heights); i++) {
++		res = btg_rpc(p, "getblock", hashes[i], "0");
++		struct bitcoin_block *block = bitcoin_block_from_hex(tmpctx, chainparams,
++							       res->output, res->output_len);
++		struct bitcoin_blkid blkid;
++		char actual_hash[hex_str_size(sizeof(struct bitcoin_blkid))];
++		tal_free(res);
++		if (!block || le32_to_cpu(block->hdr.btg_height) != heights[i] ||
++		    le32_to_cpu(block->hdr.btg_solution_size) != solution_sizes[i])
++			plugin_err(p, "BTG Core block %u has incompatible extended header framing", heights[i]);
++		bitcoin_block_blkid(block, &blkid);
++		bitcoin_blkid_to_hex(&blkid, actual_hash, sizeof(actual_hash));
++		if (!streq(actual_hash, hashes[i]))
++			plugin_err(p, "BTG Core block %u raw header hash does not match getblockhash", heights[i]);
++		tal_free(block);
++	}
++	plugin_log(p, LOG_INFORM,
++		   "BTG Core backend authenticated: regtest genesis, H2000/H2001 ForkID boundary, BTG extended block hashes");
++}
++
+ static void wait_and_check_bitcoind(struct plugin *p)
+ {
+ 	struct bcli_result *res;
+ 	const char **cmd;
+ 
++	if (chainparams->btg_forkid && bitcoind->rpcconnect &&
++	    !streq(bitcoind->rpcconnect, "127.0.0.1") &&
++	    !streq(bitcoind->rpcconnect, "localhost") &&
++	    !streq(bitcoind->rpcconnect, "::1"))
++		plugin_err(p, "btg-regtest requires a loopback-only Bitcoin Core RPC endpoint");
++
+ 	/* Special case: -rpcwait flags go on command line, not stdin */
+ 	cmd = gather_args(bitcoind, NULL, "-rpcwait", "-rpcwaittimeout=30",
+ 			  "getnetworkinfo", NULL);
+@@ -804,6 +893,12 @@ static void wait_and_check_bitcoind(struct plugin *p)
+ 					 res->args, res->exitstatus, res->output));
+ 
+ 	parse_getnetworkinfo_result(p, res->output);
++	if (chainparams->btg_forkid) {
++		if (bitcoind->version != chainparams->cli_min_supported_version ||
++		    !streq(bitcoind->subversion, "/Bitcoin Gold:31.1.0/"))
++			plugin_err(p, "btg-regtest requires the qualified Bitcoin Gold Core 31.1.0 backend");
++		verify_btg_backend(p);
++	}
+ 
+ 	tal_free(cmd);
+ 	tal_free(res);
+@@ -820,7 +915,7 @@ static const char *init(struct command *init_cmd, const char *buffer UNUSED,
+ 	wait_and_check_bitcoind(init_cmd->plugin);
+ 
+ 	/* Usually we fake up fees in regtest */
+-	if (streq(chainparams->network_name, "regtest"))
++	if (streq(chainparams->network_name, "regtest") || chainparams->btg_forkid)
+ 		bitcoind->fake_fees = !bitcoind->dev_no_fake_fees;
+ 	else
+ 		bitcoind->fake_fees = false;

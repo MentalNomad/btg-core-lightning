@@ -1,0 +1,29 @@
+diff --git a/bitcoin/block.c b/bitcoin/block.c
+index f98c09a09..4a498a706 100644
+--- a/bitcoin/block.c
++++ b/bitcoin/block.c
+@@ -153,7 +153,7 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 		hexlen--;
+ 
+ 	/* Set up the block for success. */
+-	b = tal(ctx, struct bitcoin_block);
++	b = talz(ctx, struct bitcoin_block);
+ 
+ 	/* De-hex the array. */
+ 	len = hex_data_size(hexlen);
+diff --git a/bitcoin/test/run-bitcoin_block_from_hex.c b/bitcoin/test/run-bitcoin_block_from_hex.c
+index 1a8fc9b8d..76a78af02 100644
+--- a/bitcoin/test/run-bitcoin_block_from_hex.c
++++ b/bitcoin/test/run-bitcoin_block_from_hex.c
+@@ -77,6 +77,11 @@ int main(int argc, const char *argv[])
+ 
+ 	assert(b);
+ 	assert(b->hdr.version == 0x6592a000);
++	/* Bitcoin headers do not carry the extended BTG fields. */
++	assert(b->hdr.btg_height == 0);
++	assert(memeqzero(b->hdr.btg_reserved, sizeof(b->hdr.btg_reserved)));
++	assert(memeqzero(b->hdr.btg_nonce_high, sizeof(b->hdr.btg_nonce_high)));
++	assert(b->hdr.btg_solution_size == 0);
+ 	bitcoin_blkid_from_hex("0000000000000f31173e973bc00e452b1fac350066df7db2adec1e3224ea5bc1", strlen("0000000000000f31173e973bc00e452b1fac350066df7db2adec1e3224ea5bc1"), &prev);
+ 	assert(bitcoin_blkid_eq(&prev, &b->hdr.prev_hash));
+ 	hex_decode("8a0ee58ded5de949325ebc99583e3ca84f96a6597465c611685413f50f0ead7e", strlen("8a0ee58ded5de949325ebc99583e3ca84f96a6597465c611685413f50f0ead7e"), &merkle, sizeof(merkle));

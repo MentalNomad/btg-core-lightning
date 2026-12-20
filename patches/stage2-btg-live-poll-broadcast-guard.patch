@@ -1,0 +1,67 @@
+--- a/plugins/bcli.c
++++ b/plugins/bcli.c
+@@ -308,6 +308,42 @@
+ 	return command_finished(cmd, response);
+ }
+ 
++/* Fail closed if a qualified BTG backend has rolled below its fork boundary.
++ * Called on block polling and transaction broadcast, which continue after the
++ * initial backend qualification has completed.
++ */
++static struct command_result *require_btg_postfork_tip(struct command *cmd)
++{
++	struct bcli_result *res;
++	const jsmntok_t *toks;
++	u32 blocks;
++	const char *err;
++
++	if (!chainparams->btg_forkid)
++		return NULL;
++
++	res = run_bitcoin_cli(cmd, cmd->plugin, "getblockchaininfo", NULL);
++	if (res->exitstatus != 0)
++		return command_err(cmd, res, "unable to verify BTG backend tip");
++
++	toks = json_parse_simple(res->output, res->output, res->output_len);
++	if (!toks)
++		return command_err(cmd, res, "bad JSON from BTG backend tip check");
++
++	err = json_scan(tmpctx, res->output, toks, "{blocks:%}",
++			JSON_SCAN(json_to_number, &blocks));
++	if (err)
++		return command_err(cmd, res,
++				    tal_fmt(tmpctx,
++					    "bad BTG backend tip response: %s", err));
++
++	if (blocks < 2001)
++		return command_err(cmd, res,
++				    "BTG backend tip is below the qualified post-fork boundary");
++
++	return NULL;
++}
++
+ /* Get peers that support NODE_NETWORK (full nodes).
+  * Returns array of peer ids, or empty array if none found. */
+ static int *get_fullnode_peers(const tal_t *ctx, struct command *cmd)
+@@ -367,6 +403,10 @@
+ 	           NULL))
+ 		return command_param_failed();
+ 
++	struct command_result *tip_err = require_btg_postfork_tip(cmd);
++	if (tip_err)
++		return tip_err;
++
+ 	res = run_bitcoin_cli(cmd, cmd->plugin, "getblockhash",
+ 			      tal_fmt(tmpctx, "%u", *height), NULL);
+ 
+@@ -667,6 +707,10 @@
+ 	           NULL))
+ 		return command_param_failed();
+ 
++	struct command_result *tip_err = require_btg_postfork_tip(cmd);
++	if (tip_err)
++		return tip_err;
++
+ 	if (*allowhighfees) {
+ 			highfeesarg = "0";
+ 	} else

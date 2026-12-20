@@ -1,0 +1,2379 @@
+From fd242b63a564b02e2fb5e9d497c4635317715eec Mon Sep 17 00:00:00 2001
+From: Codex <patch-author@example.invalid>
+Date: Fri, 6 Nov 2026 02:53:20 -0500
+Subject: [PATCH 1/7] Add explicit BTG regtest backend and raw block codec
+
+
+diff --git a/bitcoin/block.c b/bitcoin/block.c
+index 6838f2c39344d4756f10ef5ce2389c407d90019a..c9aee9bd976e4ecec62ca4e5885ee90907b744c8 100644
+--- a/bitcoin/block.c
++++ b/bitcoin/block.c
+@@ -5,6 +5,7 @@
+ #include <ccan/mem/mem.h>
+ #include <ccan/str/hex/hex.h>
+ #include <common/utils.h>
++#include <wire/wire.h>
+ 
+ /* Sets *cursor to NULL and returns NULL when a pull fails. */
+ static const u8 *pull(const u8 **cursor, size_t *max, void *copy, size_t n)
+@@ -42,7 +43,7 @@ static u64 pull_varint(const u8 **cursor, size_t *max)
+ 	size_t len;
+ 
+ 	len = varint_get(*cursor, *max, &ret);
+-	if (len == 0) {
++	if (len == 0 || len != varint_size(ret)) {
+ 		*cursor = NULL;
+ 		*max = 0;
+ 		return 0;
+@@ -145,6 +146,7 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 	size_t len, i, num, templen;
+ 	struct sha256_ctx shactx;
+ 	bool is_dynafed;
++	bool is_btg;
+ 	u32 height;
+ 
+ 	if (hexlen && hex[hexlen-1] == '\n')
+@@ -160,6 +162,7 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 		return tal_free(b);
+ 
+ 	sha256_init(&shactx);
++	is_btg = chainparams->btg_forkid != 0;
+ 
+ 	b->hdr.version = pull_le32(&p, &len);
+ 	sha256_le32(&shactx, b->hdr.version);
+@@ -170,6 +173,20 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 	pull(&p, &len, &b->hdr.merkle_hash, sizeof(b->hdr.merkle_hash));
+ 	sha256_update(&shactx, &b->hdr.merkle_hash, sizeof(b->hdr.merkle_hash));
+ 
++	if (is_btg) {
++		b->hdr.btg_height = cpu_to_le32(pull_le32(&p, &len));
++		/* Reserved words are canonical zero in BTG's extended block header. */
++		pull(&p, &len, b->hdr.btg_reserved, sizeof(b->hdr.btg_reserved));
++		if (!p)
++			return tal_free(b);
++		if (le32_to_cpu(b->hdr.btg_height) < 2000) {
++			for (size_t r = 0; r < sizeof(b->hdr.btg_reserved); r++) {
++				if (b->hdr.btg_reserved[r] != 0)
++					return tal_free(b);
++			}
++		}
++	}
++
+ 	b->hdr.timestamp = pull_le32(&p, &len);
+ 	sha256_le32(&shactx, b->hdr.timestamp);
+ 
+@@ -202,14 +219,52 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
+ 
+ 		b->hdr.nonce = pull_le32(&p, &len);
+ 		sha256_le32(&shactx, b->hdr.nonce);
++		if (is_btg) {
++			pull(&p, &len, b->hdr.btg_nonce_high, sizeof(b->hdr.btg_nonce_high));
++			if (!p)
++				return tal_free(b);
++			size_t ext_prefix_len = p - linear_tx;
++			u64 solution_len = pull_varint(&p, &len);
++			u32 btg_height = le32_to_cpu(b->hdr.btg_height);
++			if (!p || solution_len > 1344 || solution_len > len)
++				return tal_free(b);
++			if (btg_height < 2000) {
++				for (size_t n = 0; n < sizeof(b->hdr.btg_nonce_high); n++) {
++					if (b->hdr.btg_nonce_high[n] != 0)
++						return tal_free(b);
++				}
++				if (solution_len != 0)
++					return tal_free(b);
++			} else if ((btg_height == 2000 && solution_len != 36) ||
++				   (btg_height >= 2001 && solution_len != 68)) {
++				return tal_free(b);
++			}
++			b->hdr.btg_solution_size = cpu_to_le32(solution_len);
++			if (le32_to_cpu(b->hdr.btg_height) >= 2000) {
++				/* Post-fork BTG block IDs cover the canonical extended header. */
++				sha256_init(&shactx);
++				sha256_update(&shactx, linear_tx, ext_prefix_len);
++				u8 compact[VARINT_MAX_LEN];
++				size_t compact_len = varint_put(compact, solution_len);
++				sha256_update(&shactx, compact, compact_len);
++				sha256_update(&shactx, p, solution_len);
++			}
++			pull(&p, &len, NULL, solution_len);
++		}
+ 	}
++	if (!p)
++		return tal_free(b);
+ 	sha256_double_done(&shactx, &b->hdr.hash.shad);
+ 
+ 	num = pull_varint(&p, &len);
++	if (!p || num == 0 || num > len || num > 1000000)
++		return tal_free(b);
+ 	b->tx = tal_arr(b, struct bitcoin_tx *, num);
+ 	b->txids = tal_arr(b, struct bitcoin_txid, num);
+ 	for (i = 0; i < num; i++) {
+ 		b->tx[i] = pull_bitcoin_tx_only(b->tx, &p, &len);
++		if (!b->tx[i])
++			return tal_free(b);
+ 		b->tx[i]->chainparams = chainparams;
+ 		bitcoin_txid(b->tx[i], &b->txids[i]);
+ 	}
+@@ -265,15 +320,42 @@ void towire_bitcoin_blkid(u8 **pptr, const struct bitcoin_blkid *blkid)
+ }
+ 
+ 
++/* A stable internal discriminator for BTG regtest. This preserves the
++ * existing 32-byte internal wire format while the user-visible BOLT genesis
++ * remains shared with Bitcoin regtest. */
++static const u8 btg_regtest_wire_id[32] = {
++	0x42, 0x54, 0x47, 0x2d, 0x52, 0x45, 0x47, 0x54,
++	0x45, 0x53, 0x54, 0x2d, 0x43, 0x4c, 0x4e, 0x2d,
++	0x49, 0x44, 0x2d, 0x56, 0x31, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
++};
++
+ void towire_chainparams(u8 **cursor, const struct chainparams *chainparams)
+ {
++	if (chainparams->btg_forkid) {
++		towire_u8_array(cursor, btg_regtest_wire_id, sizeof(btg_regtest_wire_id));
++		return;
++	}
+ 	towire_bitcoin_blkid(cursor, &chainparams->genesis_blockhash);
+ }
+ 
+ void fromwire_chainparams(const u8 **cursor, size_t *max,
+ 			  const struct chainparams **chainparams)
+ {
+-	struct bitcoin_blkid genesis;
+-	fromwire_bitcoin_blkid(cursor, max, &genesis);
+-	*chainparams = chainparams_by_chainhash(&genesis);
++	struct bitcoin_blkid wire_id;
++	fromwire_bitcoin_blkid(cursor, max, &wire_id);
++	if (!*cursor) {
++		*chainparams = NULL;
++		return;
++	}
++	if (memcmp(wire_id.shad.sha.u.u8, btg_regtest_wire_id,
++		   sizeof(btg_regtest_wire_id)) == 0) {
++		*chainparams = chainparams_for_network("btg-regtest");
++		return;
++	}
++	*chainparams = chainparams_by_chainhash(&wire_id);
++	if (!*chainparams) {
++		*cursor = NULL;
++		*max = 0;
++	}
+ }
+diff --git a/bitcoin/block.h b/bitcoin/block.h
+index 8a945ca46af9819c6a89ebca0be8b566320239db..4d2d5103c4f29183f11b2f5cb93e3ae2c525a542 100644
+--- a/bitcoin/block.h
++++ b/bitcoin/block.h
+@@ -26,6 +26,11 @@ struct bitcoin_block_hdr {
+ 	le32 timestamp;
+ 	le32 target;
+ 	le32 nonce;
++	/* BTG RPC/block wire metadata; zero for Bitcoin and Elements. */
++	le32 btg_height;
++	u8 btg_reserved[28];
++	u8 btg_nonce_high[28];
++	le32 btg_solution_size;
+ 	struct bitcoin_blkid hash;
+ };
+ 
+diff --git a/bitcoin/chainparams.c b/bitcoin/chainparams.c
+index 9ce3b05202a943f64eee747c205985e07fc4cdaf..0f1fcb656e8873f5cbbe5a8d517cae9eb7222014 100644
+--- a/bitcoin/chainparams.c
++++ b/bitcoin/chainparams.c
+@@ -2,6 +2,7 @@
+ #include <assert.h>
+ #include <bitcoin/chainparams.h>
+ #include <ccan/array_size/array_size.h>
++#include <common/utils.h>
+ #include <ccan/tal/str/str.h>
+ 
+ /* Version codes for BIP32 extended keys in libwally-core.
+@@ -85,6 +86,34 @@ const struct chainparams networks[] = {
+      .bip32_key_version = {.bip32_pubkey_version = BIP32_VER_TEST_PUBLIC,
+ 			   .bip32_privkey_version = BIP32_VER_TEST_PRIVATE},
+      .is_elements = false},
++    {.network_name = "btg-regtest",
++     .onchain_hrp = "btgrt",
++     .lightning_hrp = "btgrt",
++     .bip70_name = "regtest",
++     /* BTG regtest shares Bitcoin regtest's genesis/BOLT chain hash. */
++     .genesis_blockhash = {{{.u.u8 = {0x06, 0x22, 0x6e, 0x46, 0x11, 0x1a, 0x0b,
++				      0x59, 0xca, 0xaf, 0x12, 0x60, 0x43, 0xeb,
++				      0x5b, 0xbf, 0x28, 0xc3, 0x4f, 0x3a, 0x5e,
++				      0x33, 0x2a, 0x1f, 0xc7, 0xb2, 0xb7, 0x3c,
++				      0xf1, 0x88, 0x91, 0x0f}}}},
++     .rpc_port = 18443,
++     .ln_port = 29846,
++     .cli = "bitcoin-cli",
++     .cli_args = "-regtest",
++     .cli_min_supported_version = 310100,
++     .dust_limit = { 546 },
++     .max_funding = AMOUNT_SAT_INIT((1 << 24) - 1),
++     .max_payment = AMOUNT_MSAT_INIT(0xFFFFFFFFULL),
++     .max_supply = AMOUNT_SAT_INIT(2100000000000000),
++     .when_lightning_became_cool = 1,
++     .p2pkh_version = 111,
++     .p2sh_version = 196,
++     .btg_forkid = 79,
++     .testnet = true,
++     .fee_asset_tag = NULL,
++     .bip32_key_version = {.bip32_pubkey_version = BIP32_VER_TEST_PUBLIC,
++			   .bip32_privkey_version = BIP32_VER_TEST_PRIVATE},
++     .is_elements = false},
+     {.network_name = "signet",
+      .onchain_hrp = "tb",
+      .lightning_hrp = "tbs",
+@@ -226,6 +255,11 @@ const struct chainparams *chainparams_for_network(const char *network_name)
+ 
+ const struct chainparams *chainparams_by_chainhash(const struct bitcoin_blkid *chain_hash)
+ {
++	/* The BOLT chain hash can be shared (BTG regtest and Bitcoin regtest).
++	 * Prefer the explicitly selected network when it matches. */
++	if (chainparams &&
++	    bitcoin_blkid_eq(chain_hash, &chainparams->genesis_blockhash))
++		return chainparams;
+ 	for (size_t i = 0; i < ARRAY_SIZE(networks); i++) {
+ 		if (bitcoin_blkid_eq(chain_hash, &networks[i].genesis_blockhash)) {
+ 			return &networks[i];
+diff --git a/bitcoin/chainparams.h b/bitcoin/chainparams.h
+index 05794f5c19b1c7f2ab610527cd163102382da814..564a93b85fdaca077f2144990d151cc0505805e8 100644
+--- a/bitcoin/chainparams.h
++++ b/bitcoin/chainparams.h
+@@ -44,6 +44,8 @@ struct chainparams {
+ 	const u32 when_lightning_became_cool;
+ 	const u8 p2pkh_version;
+ 	const u8 p2sh_version;
++	/* BTG signature-hash ForkID (0 on non-BTG chains). */
++	const u32 btg_forkid;
+ 
+ 	/* Whether this is a test network or not */
+ 	const bool testnet;
+diff --git a/bitcoin/test/fixtures/regtest-block-1999.hex b/bitcoin/test/fixtures/regtest-block-1999.hex
+new file mode 100755
+index 0000000000000000000000000000000000000000..a4c81637525c74bb93483eeb3f6e9cb4da2e19ef
+--- /dev/null
++++ b/bitcoin/test/fixtures/regtest-block-1999.hex
+@@ -0,0 +1 @@
++000000201a3acc15f8d6492da2dd040366349f91c837e0576b29ef9b623e050f1981a70b99f918c2b5cfb187d79955d6a61202d778e0dd46717de40bce31439692efcbadcf07000000000000000000000000000000000000000000000000000000000000b4d8c76affff7f2001000000000000000000000000000000000000000000000000000000000000000001020000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff0502cf070101ffffffff022f500900000000001976a9142b4569203694fc997e13f2c0a1383b9e16c77a0d88ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf90120000000000000000000000000000000000000000000000000000000000000000000000000
+diff --git a/bitcoin/test/fixtures/regtest-block-2000.hex b/bitcoin/test/fixtures/regtest-block-2000.hex
+new file mode 100755
+index 0000000000000000000000000000000000000000..00cbea6903b360c4a531fa6e02d4a9ad7084074e
+--- /dev/null
++++ b/bitcoin/test/fixtures/regtest-block-2000.hex
+@@ -0,0 +1 @@
++00000020a79e48e943bd7d3e30fad6fab7e307c27aa33e367a1dd0ad3022ec451baeca7e562e9ca70e995b9204e5949cccc853c754512a8adebe2273df74a41258c5222ed007000000000000000000000000000000000000000000000000000000000000927bed6affff7f200500a989022f648c4a05b29f55d7aec1a8dc8e6f8c8b133f9761b36ff89c00002405424cea5695edf7510c314b32a25c0ac1ee11dfc6b558bcfa8f4f2b461ef215dcb9e9f201020000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff0402d00700feffffff022f500900000000001976a9142b4569203694fc997e13f2c0a1383b9e16c77a0d88ac0000000000000000266a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf901200000000000000000000000000000000000000000000000000000000000000000cf070000
+diff --git a/bitcoin/test/fixtures/regtest-block-2001.hex b/bitcoin/test/fixtures/regtest-block-2001.hex
+new file mode 100755
+index 0000000000000000000000000000000000000000..50fa2f712ff666fc480348692874c95a0cafa889
+--- /dev/null
++++ b/bitcoin/test/fixtures/regtest-block-2001.hex
+@@ -0,0 +1 @@
++00000020bd4db5a9533f3151765de9715cb399a8287540fc794ccf58291a5bd8365c6845a19d2122d4dd63f690abd89ba194b031a06dcb836f0eee999152fb914687df6ed107000000000000000000000000000000000000000000000000000000000000927bed6affff7f200100f0675b6f36a386a075622a4217269e62ef36e23b0f8556fea1a3fb4300004402e4e82409fb259ad2b9b66c9d2773da913802c93f903a6e5b13f2260fc3c773e47a0519dd0626b2dc3754239f32ce6815f6b51b1fa68b1d469ce6b45203c29d74b1c2e502020000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff0402d10700feffffff022f500900000000001976a9142b4569203694fc997e13f2c0a1383b9e16c77a0d88ac0000000000000000266a24aa21a9edd841403a85eb406f9b99c44dba260163c9727c0c11d522bc825b24d15987bafd01200000000000000000000000000000000000000000000000000000000000000000d0070000020000000128394022bf44bff30d7399cb5a16e3b94fed67dc174c2e1d77df91bad5a51cb3000000006a47304402200a5aa1b7f257faacc106f6f64395f1ae0d69c715cf7d4e3e7648a246b451a4810220511b488368ae3cc0a558b0029a134d26a69a53e4402534ad2f81850be5c6257441210227d85ba011276cf25b51df6a188b75e604b38770a462b2d0e9fb2fc839ef5d3ffdffffff01f0ca052a010000001976a9142b4569203694fc997e13f2c0a1383b9e16c77a0d88ac00000000
+diff --git a/bitcoin/test/run-bitcoin_block_from_hex.c b/bitcoin/test/run-bitcoin_block_from_hex.c
+index 94b26ad5d05fa0d99ab4bb484d8a3949469f8473..d5779b31bae66549231f6dded44231b33cea3d3a 100644
+--- a/bitcoin/test/run-bitcoin_block_from_hex.c
++++ b/bitcoin/test/run-bitcoin_block_from_hex.c
+@@ -7,6 +7,7 @@
+ #include "../varint.c"
+ #include <assert.h>
+ #include <common/setup.h>
++#include <ccan/tal/grab_file/grab_file.h>
+ #include <stdio.h>
+ 
+ /* AUTOGENERATED MOCKS START */
+@@ -103,6 +104,86 @@ int main(int argc, const char *argv[])
+ 	assert(bitcoin_txid_eq(&txid, &expected_txid));
+ 
+ 	tal_free(b);
++
++	/* BTG regtest shares the BOLT genesis with Bitcoin regtest, so its
++	 * internal identity must survive an explicit chainparams wire roundtrip. */
++	const struct chainparams *btc_regtest = chainparams_for_network("regtest");
++	chainparams = btc_regtest;
++	assert(chainparams_by_chainhash(&btc_regtest->genesis_blockhash) == btc_regtest);
++	u8 *old_wire = tal_arr(NULL, u8, 0);
++	towire_chainparams(&old_wire, btc_regtest);
++	assert(tal_count(old_wire) == sizeof(struct bitcoin_blkid));
++	assert(memcmp(old_wire, btc_regtest->genesis_blockhash.shad.sha.u.u8,
++		      sizeof(struct bitcoin_blkid)) == 0);
++	const u8 *old_cursor = old_wire;
++	size_t old_max = tal_count(old_wire);
++	const struct chainparams *old_decoded;
++	fromwire_chainparams(&old_cursor, &old_max, &old_decoded);
++	assert(old_cursor && old_max == 0 && old_decoded == btc_regtest);
++	tal_free(old_wire);
++
++	const struct chainparams *btg = chainparams_for_network("btg-regtest");
++	assert(btg && btg->btg_forkid == 79);
++	chainparams = btg;
++	assert(chainparams_by_chainhash(&btg->genesis_blockhash) == btg);
++	assert(streq(btg->onchain_hrp, "btgrt"));
++	assert(streq(btg->lightning_hrp, "btgrt"));
++	u8 *wire = tal_arr(NULL, u8, 0);
++	towire_chainparams(&wire, btg);
++	const u8 *cursor = wire;
++	size_t max = tal_count(wire);
++	const struct chainparams *decoded;
++	fromwire_chainparams(&cursor, &max, &decoded);
++	assert(cursor && max == 0 && decoded == btg);
++	assert(tal_count(wire) == sizeof(struct bitcoin_blkid));
++	assert(memcmp(wire, btg->genesis_blockhash.shad.sha.u.u8,
++		      sizeof(struct bitcoin_blkid)) != 0);
++	tal_free(wire);
++
++	/* Raw RPC blocks retained from evidence/core/core-env-linux-01. */
++	const char *fixture_names[] = {
++		"bitcoin/test/fixtures/regtest-block-1999.hex",
++		"bitcoin/test/fixtures/regtest-block-2000.hex",
++		"bitcoin/test/fixtures/regtest-block-2001.hex",
++	};
++	const char *expected_hashes[] = {
++		"7ecaae1b45ec2230add01d7a363ea37ac207e3b7fad6fa303e7dbd43e9489ea7",
++		"45685c36d85b1a2958cf4c79fc407528a899b35c71e95d7651313f53a9b54dbd",
++		"17e023298954e528adb41eecdf18640aeff1f61cccd010376ae5aae143211a3a",
++	};
++	const u32 expected_heights[] = {1999, 2000, 2001};
++	const u32 expected_solution_sizes[] = {0, 36, 68};
++	chainparams = btg;
++	for (size_t i = 0; i < ARRAY_SIZE(fixture_names); i++) {
++		char *fixture = grab_file_str(NULL, fixture_names[i]);
++		assert(fixture);
++		b = bitcoin_block_from_hex(NULL, btg, fixture, strlen(fixture));
++		assert(b);
++		assert(le32_to_cpu(b->hdr.btg_height) == expected_heights[i]);
++		assert(le32_to_cpu(b->hdr.btg_solution_size) == expected_solution_sizes[i]);
++		bitcoin_blkid_from_hex(expected_hashes[i], strlen(expected_hashes[i]), &prev);
++		assert(bitcoin_blkid_eq(&prev, &b->hdr.hash));
++		tal_free(b);
++		if (i == 0) {
++			/* The extended solution length is canonical and bounded before parsing. */
++			char *bad = tal_strdup(NULL, fixture);
++			bad[280] = 'f'; bad[281] = 'd';
++			bad[282] = '0'; bad[283] = '0'; bad[284] = '0'; bad[285] = '0';
++			assert(!bitcoin_block_from_hex(NULL, btg, bad, strlen(bad)));
++			tal_free(bad);
++			bad = tal_strdup(NULL, fixture);
++			bad[224] = '0'; bad[225] = '1';
++			assert(!bitcoin_block_from_hex(NULL, btg, bad, strlen(bad)));
++			tal_free(bad);
++			bad = tal_strdup(NULL, fixture);
++			bad[144] = '0'; bad[145] = '1';
++			assert(!bitcoin_block_from_hex(NULL, btg, bad, strlen(bad)));
++			tal_free(bad);
++			assert(!bitcoin_block_from_hex(NULL, btg, fixture, strlen(fixture) - 3));
++		}
++		tal_free(fixture);
++	}
++
+ 	common_shutdown();
+ 	return 0;
+ }
+diff --git a/lightningd/bitcoind.c b/lightningd/bitcoind.c
+index 317180e85ee524bba44cbd30281e9e9062b4ce17..eb3fda6b526a509a4f66669869466b7649292dbf 100644
+--- a/lightningd/bitcoind.c
++++ b/lightningd/bitcoind.c
+@@ -441,7 +441,7 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
+ 			     struct getrawblockbyheight_call *call)
+ {
+ 	const jsmntok_t *resulttok;
+-	const char *block_str, *err;
++	const char *block_str, *blockhash_str, *err;
+ 	struct bitcoin_blkid blkid;
+ 	struct bitcoin_block *blk;
+ 	const tal_t *ctx;
+@@ -464,12 +464,16 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
+ 	}
+ 
+ 	err = json_scan(tmpctx, buf, resulttok, "{blockhash:%,block:%}",
+-			JSON_SCAN(json_to_sha256, &blkid.shad.sha),
++			JSON_SCAN_TAL(tmpctx, json_strdup, &blockhash_str),
+ 			JSON_SCAN_TAL(tmpctx, json_strdup, &block_str));
+ 	if (err)
+ 		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
+ 				     "getrawblockbyheight",
+ 				     "bad 'result' field: %s", err);
++	if (!bitcoin_blkid_from_hex(blockhash_str, strlen(blockhash_str), &blkid))
++		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
++				     "getrawblockbyheight",
++				     "bad 'blockhash' encoding");
+ 
+ 	blk = bitcoin_block_from_hex(tmpctx, chainparams, block_str,
+ 				     strlen(block_str));
+@@ -477,6 +481,12 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
+ 		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
+ 				     "getrawblockbyheight",
+ 				     "bad block");
++	if (chainparams->btg_forkid &&
++	    (le32_to_cpu(blk->hdr.btg_height) != call->height ||
++	     !bitcoin_blkid_eq(&blkid, &blk->hdr.hash)))
++		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
++				     "getrawblockbyheight",
++				     "BTG block height or computed hash does not match RPC metadata");
+ 
+ 	call->cb(call->bitcoind, call->height, &blkid, blk, call->cb_arg);
+ 
+diff --git a/lightningd/options.c b/lightningd/options.c
+index c6a9f486e717d5ae14161ece84bbf202cc23c7fb..2e70400b29ad5041825f0d4f590a1b9d842f15bc 100644
+--- a/lightningd/options.c
++++ b/lightningd/options.c
+@@ -706,6 +706,8 @@ static char *opt_force_channel_secrets(const char *optarg,
+ static char *opt_force_featureset(const char *optarg,
+ 				  struct lightningd *ld)
+ {
++	if (chainparams->btg_forkid)
++		return "--force-features is not supported for btg-regtest";
+ 	char **parts = tal_strsplit(tmpctx, optarg, "/", STR_EMPTY_OK);
+ 	if (tal_count(parts) != NUM_FEATURE_PLACE + 1) {
+ 		if (!strstarts(optarg, "-") && !strstarts(optarg, "+"))
+@@ -775,6 +777,8 @@ static char *opt_set_crash_timeout(const char *arg, struct lightningd *ld)
+ 	return NULL;
+ }
+ 
++static char *opt_set_any_channel_type(void *arg);
++
+ static void dev_register_opts(struct lightningd *ld)
+ {
+ 	/* We might want to debug plugins, which are started before normal
+@@ -906,7 +910,7 @@ static void dev_register_opts(struct lightningd *ld)
+ 		       &ld->config.allowdustreserve,
+ 		       "If true, we allow the `fundchannel` RPC command and the `openchannel` plugin hook to set a reserve that is below the dust limit.");
+ 	clnopt_noarg("--dev-any-channel-type", OPT_DEV,
+-		     opt_set_bool,
++		     opt_set_any_channel_type,
+ 		     &ld->dev_any_channel_type,
+ 		     "Allow sending any channel type, and accept any");
+ 	clnopt_noarg("--dev-allow-shutdown-destination-change", OPT_DEV,
+@@ -1247,8 +1251,18 @@ static char *opt_set_wumbo(struct lightningd *ld)
+ 	return NULL;
+ }
+ 
++static char *opt_set_any_channel_type(void *arg)
++{
++	bool *dev_any_channel_type = arg;
++	if (chainparams->btg_forkid)
++		return "--dev-any-channel-type is not supported for btg-regtest";
++	return opt_set_bool(dev_any_channel_type);
++}
++
+ static char *opt_set_dual_fund(struct lightningd *ld)
+ {
++	if (chainparams->btg_forkid)
++		return "dual funding is not qualified for btg-regtest";
+ 	/* Dual funding implies static remotkey */
+ 	feature_set_or(ld->our_features,
+ 		       take(feature_set_for_feature(NULL,
+@@ -1261,6 +1275,8 @@ static char *opt_set_dual_fund(struct lightningd *ld)
+ 
+ static char *opt_set_splicing(struct lightningd *ld)
+ {
++	if (chainparams->btg_forkid)
++		return "splicing is not qualified for btg-regtest";
+ 	/* Show deprecation warning */
+ 	if (!opt_deprecated_ok(ld, "experimental_splicing", NULL,
+ 			       "v26.04", "v27.04"))
+@@ -1866,6 +1882,27 @@ void handle_early_opts(struct lightningd *ld, int argc, char *argv[])
+ 	else
+ 		ld->config = mainnet_config;
+ 
++	/* BTG regtest has no qualified public peer discovery or channel peers. */
++	if (chainparams->btg_forkid) {
++		ld->config.use_dns = false;
++		ld->config.ip_discovery = OPT_AUTOBOOL_FALSE;
++	}
++
++	/* These capabilities have not been qualified for BTG regtest. */
++	if (chainparams->btg_forkid) {
++		static const u32 unsupported[] = {
++			OPTIONAL_FEATURE(OPT_ZEROCONF),
++			OPTIONAL_FEATURE(OPT_SHUTDOWN_ANYSEGWIT),
++			OPTIONAL_FEATURE(OPT_ANCHOR_OUTPUTS_DEPRECATED),
++			OPTIONAL_FEATURE(OPT_ANCHORS_ZERO_FEE_HTLC_TX),
++			OPTIONAL_FEATURE(OPT_SPLICE),
++			OPTIONAL_FEATURE(OPT_DUAL_FUND),
++		};
++		for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++)
++			feature_set_sub(ld->our_features,
++					feature_set_for_feature(tmpctx, unsupported[i]));
++	}
++
+ 	/* No anchors if we're elements */
+ 	if (chainparams->is_elements) {
+ 		feature_set_sub(ld->our_features,
+@@ -1874,7 +1911,7 @@ void handle_early_opts(struct lightningd *ld, int argc, char *argv[])
+ 	}
+ 
+ 	/* Set the ln_port given from chainparams */
+-	ld->config.ip_discovery_port = chainparams->ln_port;
++	ld->config.ip_discovery_port = chainparams->btg_forkid ? 0 : chainparams->ln_port;
+ 
+ 	/* Now we can initialize wallet_dsn */
+ 	ld->wallet_dsn = tal_fmt(ld, "sqlite3://%s/lightningd.sqlite3",
+diff --git a/lightningd/plugin.c b/lightningd/plugin.c
+index c1b330cec67a28767ac5c6e6a4fca4c729de075f..38a2a8792b12d814f7062f8a8fb6fd1fa5cd8299 100644
+--- a/lightningd/plugin.c
++++ b/lightningd/plugin.c
+@@ -1749,6 +1749,10 @@ static const char *plugin_parse_getmanifest_response(const char *buffer,
+ 				    buffer + featurestok->start);
+ 		}
+ 
++		if (chainparams->btg_forkid && have_featurebits)
++			return tal_fmt(plugin,
++				    "custom featurebits are disabled for btg-regtest");
++
+ 		if (!feature_set_or(ld->our_features, fset)) {
+ 			return tal_fmt(plugin,
+ 				    "Custom featurebits already present");
+diff --git a/plugins/bcli.c b/plugins/bcli.c
+index 0685df137248a6e4b8189aaeadbbb401129d23eb..39c69a93b35228faaeada74b7bb8385b281fe81a 100644
+--- a/plugins/bcli.c
++++ b/plugins/bcli.c
+@@ -8,6 +8,8 @@
+ #include <common/json_param.h>
+ #include <common/json_stream.h>
+ #include <common/memleak.h>
++#include <bitcoin/block.h>
++#include <ccan/str/hex/hex.h>
+ #include <errno.h>
+ #include <inttypes.h>
+ #include <plugins/libplugin.h>
+@@ -31,6 +33,7 @@ struct bitcoind {
+ 
+ 	/* bitcoind's version, used for compatibility checks. */
+ 	u32 version;
++	char *subversion;
+ 
+ 	/* How long to keep trying to contact bitcoind
+ 	 * before fatally exiting. */
+@@ -93,6 +96,9 @@ static const char **gather_argsv(const tal_t *ctx, const char ***stdinargs, cons
+ 	if (bitcoind->rpcconnect)
+ 		add_arg(&args,
+ 			tal_fmt(args, "-rpcconnect=%s", bitcoind->rpcconnect));
++	else if (chainparams->btg_forkid)
++		/* Do not inherit rpcconnect from bitcoind.conf for this private chain. */
++		add_arg(&args, "-rpcconnect=127.0.0.1");
+ 	if (bitcoind->rpcport)
+ 		add_arg(&args,
+ 			tal_fmt(args, "-rpcport=%s", bitcoind->rpcport));
+@@ -403,7 +409,8 @@ static struct command_result *getrawblockbyheight(struct command *cmd,
+ 		}
+ 
+ 		/* Try fetching from peers if bitcoind >= 23.0.0 */
+-		if (bitcoind->version >= BITCOIND_VERSION_GETBLOCKFROMPEER) {
++		if (!chainparams->btg_forkid &&
++		    bitcoind->version >= BITCOIND_VERSION_GETBLOCKFROMPEER) {
+ 			if (!peers)
+ 				peers = get_fullnode_peers(cmd, cmd);
+ 
+@@ -485,6 +492,9 @@ static struct command_result *getchaininfo(struct command *cmd,
+ 	if (err)
+ 		return command_err(cmd, res, tal_fmt(tmpctx, "bad JSON: %s", err));
+ 
++	if (chainparams->btg_forkid && blocks < 2001)
++		return command_err(cmd, res, "BTG backend tip is below the qualified post-fork boundary");
++
+ 	if (bitcoind->dev_ignore_ibd)
+ 		ibd = false;
+ 
+@@ -761,9 +771,10 @@ static void parse_getnetworkinfo_result(struct plugin *p, const char *buf)
+ 			   buf);
+ 
+ 	/* Check that we have a fully-featured `estimatesmartfee`. */
+-	err = json_scan(tmpctx, buf, result, "{version:%,localrelay:%}",
++	err = json_scan(tmpctx, buf, result, "{version:%,localrelay:%,subversion:%}",
+ 			JSON_SCAN(json_to_u32, &bitcoind->version),
+-			JSON_SCAN(json_to_bool, &tx_relay));
++			JSON_SCAN(json_to_bool, &tx_relay),
++			JSON_SCAN_TAL(bitcoind, json_strdup, &bitcoind->subversion));
+ 	if (err)
+ 		plugin_err(p, "%s.  Got '%.*s'. Can not"
+ 			   " continue without proceeding to sanity checks.",
+@@ -783,11 +794,89 @@ static void parse_getnetworkinfo_result(struct plugin *p, const char *buf)
+ 	tal_free(result);
+ }
+ 
++static struct bcli_result *btg_rpc(struct plugin *p, const char *method,
++				   const char *arg, const char *arg2)
++{
++	const char **args = gather_args(bitcoind, NULL, method, arg, arg2, NULL);
++	struct bcli_result *res = execute_bitcoin_cli(bitcoind, p, args, NULL);
++	tal_free(args);
++	if (res->exitstatus != 0)
++		plugin_err(p, "BTG backend qualification RPC '%s' failed: %s",
++			   method, res->output);
++	return res;
++}
++
++/* Refuse the shared Bitcoin regtest backend unless it proves the BTG chain,
++ * ForkID boundary and extended block codec that this network requires. */
++static void verify_btg_backend(struct plugin *p)
++{
++	struct bcli_result *res;
++	const jsmntok_t *tokens;
++	const char *chain, *err;
++	u32 blocks;
++	const char *hashes[3];
++	char *hash_storage[3];
++	const u32 heights[] = {0, 2000, 2001};
++	const u32 solution_sizes[] = {0, 36, 68};
++	char expected_genesis[hex_str_size(sizeof(struct bitcoin_blkid))];
++
++	res = btg_rpc(p, "getblockchaininfo", NULL, NULL);
++	tokens = json_parse_simple(res->output, res->output, res->output_len);
++	if (!tokens)
++		plugin_err(p, "BTG backend returned invalid getblockchaininfo JSON");
++	err = json_scan(tmpctx, res->output, tokens, "{chain:%,blocks:%}",
++			JSON_SCAN_TAL(tmpctx, json_strdup, &chain),
++			JSON_SCAN(json_to_u32, &blocks));
++	if (err || !streq(chain, "regtest") || blocks < 2001)
++		plugin_err(p, "btg-regtest requires a regtest Core chain at height 2001 or later");
++	tal_free(tokens);
++	tal_free(res);
++
++	bitcoin_blkid_to_hex(&chainparams->genesis_blockhash, expected_genesis,
++			     sizeof(expected_genesis));
++	for (size_t i = 0; i < ARRAY_SIZE(heights); i++) {
++		char height_arg[12];
++		snprintf(height_arg, sizeof(height_arg), "%u", heights[i]);
++		res = btg_rpc(p, "getblockhash", height_arg, NULL);
++		res->output[strcspn(res->output, "\r\n")] = '\0';
++		hash_storage[i] = tal_strdup(tmpctx, res->output);
++		tal_free(res);
++		hashes[i] = hash_storage[i];
++		if (i == 0 && !streq(hashes[i], expected_genesis))
++			plugin_err(p, "btg-regtest Core genesis does not match the configured BTG regtest identity");
++	}
++
++	for (size_t i = 1; i < ARRAY_SIZE(heights); i++) {
++		res = btg_rpc(p, "getblock", hashes[i], "0");
++		struct bitcoin_block *block = bitcoin_block_from_hex(tmpctx, chainparams,
++							       res->output, res->output_len);
++		struct bitcoin_blkid blkid;
++		char actual_hash[hex_str_size(sizeof(struct bitcoin_blkid))];
++		tal_free(res);
++		if (!block || le32_to_cpu(block->hdr.btg_height) != heights[i] ||
++		    le32_to_cpu(block->hdr.btg_solution_size) != solution_sizes[i])
++			plugin_err(p, "BTG Core block %u has incompatible extended header framing", heights[i]);
++		bitcoin_block_blkid(block, &blkid);
++		bitcoin_blkid_to_hex(&blkid, actual_hash, sizeof(actual_hash));
++		if (!streq(actual_hash, hashes[i]))
++			plugin_err(p, "BTG Core block %u raw header hash does not match getblockhash", heights[i]);
++		tal_free(block);
++	}
++	plugin_log(p, LOG_INFORM,
++		   "BTG Core backend authenticated: regtest genesis, H2000/H2001 ForkID boundary, BTG extended block hashes");
++}
++
+ static void wait_and_check_bitcoind(struct plugin *p)
+ {
+ 	struct bcli_result *res;
+ 	const char **cmd;
+ 
++	if (chainparams->btg_forkid && bitcoind->rpcconnect &&
++	    !streq(bitcoind->rpcconnect, "127.0.0.1") &&
++	    !streq(bitcoind->rpcconnect, "localhost") &&
++	    !streq(bitcoind->rpcconnect, "::1"))
++		plugin_err(p, "btg-regtest requires a loopback-only Bitcoin Core RPC endpoint");
++
+ 	/* Special case: -rpcwait flags go on command line, not stdin */
+ 	cmd = gather_args(bitcoind, NULL, "-rpcwait", "-rpcwaittimeout=30",
+ 			  "getnetworkinfo", NULL);
+@@ -804,6 +893,12 @@ static void wait_and_check_bitcoind(struct plugin *p)
+ 					 res->args, res->exitstatus, res->output));
+ 
+ 	parse_getnetworkinfo_result(p, res->output);
++	if (chainparams->btg_forkid) {
++		if (bitcoind->version != chainparams->cli_min_supported_version ||
++		    !streq(bitcoind->subversion, "/Bitcoin Gold:31.1.0/"))
++			plugin_err(p, "btg-regtest requires the qualified Bitcoin Gold Core 31.1.0 backend");
++		verify_btg_backend(p);
++	}
+ 
+ 	tal_free(cmd);
+ 	tal_free(res);
+@@ -820,7 +915,7 @@ static const char *init(struct command *init_cmd, const char *buffer UNUSED,
+ 	wait_and_check_bitcoind(init_cmd->plugin);
+ 
+ 	/* Usually we fake up fees in regtest */
+-	if (streq(chainparams->network_name, "regtest"))
++	if (streq(chainparams->network_name, "regtest") || chainparams->btg_forkid)
+ 		bitcoind->fake_fees = !bitcoind->dev_no_fake_fees;
+ 	else
+ 		bitcoind->fake_fees = false;
+-- 
+2.34.1
+
+
+From 3d09713aa8f180d87d558acee78bd88ef3386aa8 Mon Sep 17 00:00:00 2001
+From: Codex <patch-author@example.invalid>
+Date: Fri, 6 Nov 2026 02:45:39 -0500
+Subject: [PATCH 2/7] Use SegWit v0 outputs on BTG regtest
+
+
+diff --git a/bitcoin/tx.c b/bitcoin/tx.c
+index dabd5255619db859a8664970c4ddf9b893b50a7d..6c7de3e5e4394e5c653a31fe958b5fabd7685817 100644
+--- a/bitcoin/tx.c
++++ b/bitcoin/tx.c
+@@ -961,7 +961,9 @@ size_t bitcoin_tx_2of2_input_witness_weight(void)
+ 
+ size_t change_weight(void)
+ {
+-	return bitcoin_tx_output_weight(chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
++	return bitcoin_tx_output_weight(chainparams->is_elements || chainparams->btg_forkid
++					? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN
++					: BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
+ }
+ 
+ struct amount_sat change_fee(u32 feerate_perkw,	size_t total_weight)
+diff --git a/common/json_param.c b/common/json_param.c
+index 18bd284c0f22b2e30dd2f5b5415bfefdd279d9d9..4a6c3b557242c4c414a7de4a72881b72036a71c3 100644
+--- a/common/json_param.c
++++ b/common/json_param.c
+@@ -868,7 +868,7 @@ json_to_address_scriptpubkey(const tal_t *ctx,
+ 			witness_ok = (witness_program_len == 20 ||
+ 				       witness_program_len == 32);
+ 		} else
+-			witness_ok = true;
++			witness_ok = !chainparams->btg_forkid;
+ 
+ 		if (!witness_ok)
+ 			return ADDRESS_PARSE_UNRECOGNIZED;
+diff --git a/lightningd/channel.c b/lightningd/channel.c
+index 0ffafcd676df492dd4bf62c440ad40e75cee1787..9144ca181a59a6ad6bc46c1a54419c42c0932508 100644
+--- a/lightningd/channel.c
++++ b/lightningd/channel.c
+@@ -665,7 +665,7 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
+ 	if (local_shutdown_scriptpubkey) {
+ 		channel->shutdown_scriptpubkey[LOCAL]
+ 			= tal_steal(channel, local_shutdown_scriptpubkey);
+-	} else if (anysegwit) {
++	} else if (anysegwit && !chainparams->btg_forkid) {
+ 		channel->shutdown_scriptpubkey[LOCAL]
+ 			= p2tr_for_keyidx(channel, channel->peer->ld,
+ 						channel->final_key_idx);
+diff --git a/lightningd/closing_control.c b/lightningd/closing_control.c
+index c5aeed4ee4b398c2b98260bd5c60e2d5dc90be01..da5a8c83014f9527de4c8f3d24e38b89e5fef5f4 100644
+--- a/lightningd/closing_control.c
++++ b/lightningd/closing_control.c
+@@ -880,9 +880,10 @@ static struct command_result *json_close(struct command *cmd,
+ 	}
+ 
+ 	/* Don't send a scriptpubkey peer won't accept */
+-	anysegwit = !chainparams->is_elements && feature_negotiated(cmd->ld->our_features,
+-				       channel->peer->their_features,
+-				       OPT_SHUTDOWN_ANYSEGWIT);
++	anysegwit = !chainparams->is_elements && !chainparams->btg_forkid
++		&& feature_negotiated(cmd->ld->our_features,
++				      channel->peer->their_features,
++				      OPT_SHUTDOWN_ANYSEGWIT);
+ 
+ 	/* In theory, this could happen if the peer had anysegwit when channel was
+ 	 * established, and doesn't now.  Doesn't happen, and if it did we could
+diff --git a/lightningd/invoice.c b/lightningd/invoice.c
+index 15691fe7e51cc5af18901146397352506187d670..8a67281a04ad88a0f64ee6c5c34c108bf457f29c 100644
+--- a/lightningd/invoice.c
++++ b/lightningd/invoice.c
+@@ -1202,15 +1202,17 @@ static struct command_result *json_invoice(struct command *cmd,
+ 		}
+ 	} else if (cmd->ld->unified_invoices) {
+ 		struct pubkey pubkey;
+-		const u8 *p2tr;
++		const enum addrtype type = chainparams->btg_forkid ? ADDR_BECH32 : ADDR_P2TR;
+ 
+ 		fallback_scripts = tal_arr(cmd, const u8 *, 1);
+ 
+-		if (!newaddr_inner(cmd, &pubkey, ADDR_P2TR))
++		if (!newaddr_inner(cmd, &pubkey, type))
+ 			return command_fail(cmd, LIGHTNINGD, "Keys exhausted ");
+ 
+-		p2tr = scriptpubkey_p2tr(fallback_scripts, &pubkey);
+-		fallback_scripts[0] = p2tr;
++		if (type == ADDR_BECH32)
++			fallback_scripts[0] = scriptpubkey_p2wpkh(fallback_scripts, &pubkey);
++		else
++			fallback_scripts[0] = scriptpubkey_p2tr(fallback_scripts, &pubkey);
+ 	}
+ 
+ 	if (preimage)
+diff --git a/lightningd/onchain_control.c b/lightningd/onchain_control.c
+index a7e0a0ff7d6b83a6c96469408d6461f6ecb12128..1172d5d6a99f43f945e0a6fee7615fce35da7401 100644
+--- a/lightningd/onchain_control.c
++++ b/lightningd/onchain_control.c
+@@ -1025,7 +1025,7 @@ static struct bitcoin_tx *onchaind_tx_unsigned(const tal_t *ctx,
+ 	bitcoin_tx_add_input(tx, &info->out, info->to_self_delay,
+ 			     NULL, info->out_sats, NULL, info->wscript);
+ 
+-	if (chainparams->is_elements) {
++	if (chainparams->is_elements || chainparams->btg_forkid) {
+ 		bitcoin_tx_add_output(
+ 			tx, scriptpubkey_p2wpkh(tmpctx, &final_key), NULL, info->out_sats);
+ 		keypath_ok = psbt_add_keypath_to_last_output(tx, channel->final_key_idx, &final_wallet_ext_key, false /* is_taproot */);
+diff --git a/lightningd/opening_control.c b/lightningd/opening_control.c
+index d28654c8cf13694e12084aad1eaee3fb82986438..75c07ba895cbafb1ffbd9806550416956bac55ae 100644
+--- a/lightningd/opening_control.c
++++ b/lightningd/opening_control.c
+@@ -116,8 +116,7 @@ wallet_commit_channel(struct lightningd *ld,
+ 	 */
+ 	assert(!(uc->got_offer && uc->fc));
+ 
+-	/* FIXME: P2TR for elements! */
+-	if (chainparams->is_elements)
++	if (chainparams->is_elements || chainparams->btg_forkid)
+ 		addrtype = ADDR_BECH32;
+ 	else if (feature_negotiated(ld->our_features,
+ 				    uc->peer->their_features,
+diff --git a/plugins/spender/multiwithdraw.c b/plugins/spender/multiwithdraw.c
+index c647bf7c95a79d261b870d851de9d35b929537a3..d10c333bf6bb16dee907f6c0c229b02a6a836467 100644
+--- a/plugins/spender/multiwithdraw.c
++++ b/plugins/spender/multiwithdraw.c
+@@ -509,7 +509,8 @@ mw_get_change_addr(struct multiwithdraw_command *mw)
+ 	req = jsonrpc_request_start(mw->cmd,
+ 				    "newaddr",
+ 				    &mw_after_newaddr, &mw_forward_error, mw);
+-	json_add_string(req->js, "addresstype", chainparams->is_elements ? "bech32" : "p2tr");
++	json_add_string(req->js, "addresstype",
++			chainparams->is_elements || chainparams->btg_forkid ? "bech32" : "p2tr");
+ 	return send_outreq(req);
+ }
+ 
+@@ -523,7 +524,8 @@ mw_after_newaddr(struct command *cmd,
+ 	const jsmntok_t *bech32tok;
+ 	const u8 *script;
+ 
+-	bech32tok = json_get_member(buf, result, chainparams->is_elements ? "bech32" : "p2tr");
++	bech32tok = json_get_member(buf, result,
++				    chainparams->is_elements || chainparams->btg_forkid ? "bech32" : "p2tr");
+ 	if (!bech32tok
+ 	 || json_to_address_scriptpubkey(mw, chainparams, buf, bech32tok,
+ 					 &script) != ADDRESS_PARSE_SUCCESS)
+diff --git a/wallet/reservation.c b/wallet/reservation.c
+index a340cd8803e764f6465f8a6a5f0053b77579340b..5fbf7928c5ebd35191d43ef4ba93c051f5c780a2 100644
+--- a/wallet/reservation.c
++++ b/wallet/reservation.c
+@@ -363,8 +363,7 @@ static struct command_result *finish_psbt(struct command *cmd,
+ 		u8 *b32script;
+ 		enum addrtype type;
+ 
+-		/* FIXME: P2TR for elements! */
+-		if (chainparams->is_elements)
++		if (chainparams->is_elements || chainparams->btg_forkid)
+ 			type = ADDR_BECH32;
+ 		else
+ 			type = ADDR_P2TR;
+@@ -376,7 +375,7 @@ static struct command_result *finish_psbt(struct command *cmd,
+ 					    "Failed to generate change address."
+ 					    " Keys exhausted.");
+ 
+-		if (chainparams->is_elements) {
++		if (type == ADDR_BECH32) {
+ 			b32script = p2wpkh_for_keyidx(tmpctx, cmd->ld, keyidx);
+ 		} else {
+ 			b32script = p2tr_for_keyidx(tmpctx, cmd->ld, keyidx);
+@@ -390,8 +389,7 @@ static struct command_result *finish_psbt(struct command *cmd,
+ 		change_outnum = psbt->num_outputs;
+ 		psbt_append_output(psbt, b32script, change);
+ 		/* Add additional weight of output */
+-		weight += bitcoin_tx_output_weight(
+-				chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
++		weight += bitcoin_tx_output_weight(tal_bytelen(b32script));
+ 	} else {
+ 		change_outnum = -1;
+ 	}
+@@ -701,8 +699,7 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
+ 	if (!b32script) {
+ 		enum addrtype type;
+ 
+-		/* FIXME: P2TR for elements! */
+-		if (chainparams->is_elements)
++		if (chainparams->is_elements || chainparams->btg_forkid)
+ 			type = ADDR_BECH32;
+ 		else
+ 			type = ADDR_P2TR;
+@@ -713,7 +710,7 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
+ 					    "Failed to generate change address."
+ 					    " Keys exhausted.");
+ 
+-		if (chainparams->is_elements) {
++		if (type == ADDR_BECH32) {
+ 			b32script = p2wpkh_for_keyidx(tmpctx, cmd->ld, keyidx);
+ 		} else {
+ 			b32script = p2tr_for_keyidx(tmpctx, cmd->ld, keyidx);
+@@ -735,8 +732,11 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
+ 	}
+ 
+ 	/* Add additional weight of output */
+-	weight = bitcoin_tx_output_weight(
+-			chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
++	if (chainparams->btg_forkid)
++		weight = bitcoin_tx_output_weight(tal_bytelen(b32script));
++	else
++		weight = bitcoin_tx_output_weight(chainparams->is_elements
++			? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
+ 
+ 	response = json_stream_success(cmd);
+ 	json_add_psbt(response, "psbt", psbt);
+diff --git a/wallet/wallet.c b/wallet/wallet.c
+index e9a842c570bbb8799780157709a16cf695ae9ab3..cfdde6426c515e4735faa7f59697a3633595c4c0 100644
+--- a/wallet/wallet.c
++++ b/wallet/wallet.c
+@@ -129,6 +129,9 @@ static void our_addresses_add_for_index(struct wallet *w, u32 i)
+ 		addrtype = ADDR_ALL;
+ 	}
+ 
++	if (chainparams->btg_forkid)
++		addrtype &= ADDR_BECH32;
++
+ 	/* Generate scripts based on address type */
+ 	if (addrtype == ADDR_P2SH_SEGWIT) {
+ 		/* This doesn't happen */
+diff --git a/wallet/walletrpc.c b/wallet/walletrpc.c
+index e76fb06e4af0efc24ec9ae6991ecc7dc0a5457be..92db3f081427db8e9747ee0be3a54360a8e4a43a 100644
+--- a/wallet/walletrpc.c
++++ b/wallet/walletrpc.c
+@@ -92,6 +92,10 @@ static struct command_result *param_newaddr(struct command *cmd,
+ 					    const jsmntok_t *tok,
+ 					    enum addrtype **addrtype)
+ {
++	if (chainparams->btg_forkid && !json_tok_streq(buffer, tok, "bech32"))
++		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
++				    "btg-regtest only supports bech32 wallet addresses");
++
+ 	*addrtype = tal(cmd, enum addrtype);
+ 	if (json_tok_streq(buffer, tok, "bech32"))
+ 		**addrtype = ADDR_BECH32;
+@@ -144,7 +148,9 @@ static struct command_result *json_newaddr(struct command *cmd,
+ 
+ 	if (!addrtype) {
+ 		addrtype = tal(cmd, enum addrtype);
+-		if (command_deprecated_in_ok(cmd, "addresstype.defaultbech32",
++		if (chainparams->btg_forkid)
++			*addrtype = ADDR_BECH32;
++		else if (command_deprecated_in_ok(cmd, "addresstype.defaultbech32",
+ 					     "v25.12", "v26.12"))
+ 			*addrtype = ADDR_ALL;
+ 		else
+@@ -159,8 +165,9 @@ static struct command_result *json_newaddr(struct command *cmd,
+ 
+ 	/* Generate addresses based on requested type */
+ 	bech32 = encode_pubkey_to_addr(cmd, &pubkey, ADDR_BECH32, NULL);
+-	p2tr = encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL);
+-	if (!bech32 || !p2tr) {
++	p2tr = (*addrtype & ADDR_P2TR)
++		? encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL) : NULL;
++	if (!bech32 || ((*addrtype & ADDR_P2TR) && !p2tr)) {
+ 		return command_fail(cmd, LIGHTNINGD,
+ 				    "p2wpkh address encoding failure.");
+ 	}
+@@ -247,7 +254,7 @@ static struct command_result *json_listaddresses(struct command *cmd,
+ 				abort();
+ 			}
+ 		}
+-		if (listaddrtypes[i].addrtype == ADDR_P2TR || listaddrtypes[i].addrtype == ADDR_ALL) {
++		if (!chainparams->btg_forkid && (listaddrtypes[i].addrtype & ADDR_P2TR)) {
+ 			out_p2tr = encode_pubkey_to_addr(cmd,
+ 								&pubkey,
+ 								ADDR_P2TR,
+@@ -325,15 +332,6 @@ static struct command_result *json_listaddrs(struct command *cmd,
+ 			abort();
+ 		}
+ 
+-		// p2tr
+-		char *out_p2tr = encode_pubkey_to_addr(cmd,
+-						       &pubkey,
+-						       ADDR_P2TR,
+-						       /* out_redeemscript */ NULL);
+-		if (!out_p2tr) {
+-			abort();
+-		}
+-
+ 		// outputs
+ 		json_object_start(response, NULL);
+ 		json_add_u64(response, "keyidx", keyidx);
+@@ -341,7 +339,12 @@ static struct command_result *json_listaddrs(struct command *cmd,
+ 		json_add_string(response, "bech32", out_p2wpkh);
+ 		json_add_hex_talarr(response, "bech32_redeemscript",
+ 				    redeemscript_p2wpkh);
+-		json_add_string(response, "p2tr", out_p2tr);
++		if (!chainparams->btg_forkid) {
++			char *out_p2tr = encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL);
++			if (!out_p2tr)
++				abort();
++			json_add_string(response, "p2tr", out_p2tr);
++		}
+ 		json_object_end(response);
+ 	}
+ 	json_array_end(response);
+-- 
+2.34.1
+
+
+From 5251f443f6f3a735a44d5ed9d361be9cde7fbbda Mon Sep 17 00:00:00 2001
+From: Codex <patch-author@example.invalid>
+Date: Fri, 6 Nov 2026 03:06:29 -0500
+Subject: [PATCH 3/7] Apply BTG ForkID to wallet and channel signatures
+
+
+diff --git a/bitcoin/psbt.c b/bitcoin/psbt.c
+index 10dada97edeab7521cf69a4a43410be7dca7e7ac..b87fe2ab5ce3860e98180f462da274e179fcb3dd 100644
+--- a/bitcoin/psbt.c
++++ b/bitcoin/psbt.c
+@@ -353,10 +353,11 @@ bool psbt_input_set_signature(struct wally_psbt *psbt, size_t in,
+ 	pubkey_to_der(pk_der, pubkey);
+ 	sig_len = signature_to_der(sig_der, sig);
+ 	tal_wally_start();
+-	wally_psbt_input_set_sighash(&psbt->inputs[in], sig->sighash_type);
+-	ok = wally_psbt_input_add_signature(&psbt->inputs[in],
+-					    pk_der, sizeof(pk_der),
+-					    sig_der, sig_len) == WALLY_OK;
++	ok = wally_psbt_input_set_sighash(&psbt->inputs[in],
++					  sig->sighash_type) == WALLY_OK
++		&& wally_psbt_input_add_signature(&psbt->inputs[in],
++						  pk_der, sizeof(pk_der),
++						  sig_der, sig_len) == WALLY_OK;
+ 	tal_wally_end(psbt);
+ 	return ok;
+ }
+diff --git a/bitcoin/signature.c b/bitcoin/signature.c
+index 5ae7bd555a6b7bc5a97a96c8cc2fead045f5fec1..638ca9f1b03fc99336824c9f5334a6a0e6cbb6fe 100644
+--- a/bitcoin/signature.c
++++ b/bitcoin/signature.c
+@@ -3,8 +3,11 @@
+ #include <bitcoin/privkey.h>
+ #include <bitcoin/psbt.h>
+ #include <bitcoin/pubkey.h>
++#include <bitcoin/script.h>
++#include <bitcoin/shadouble.h>
+ #include <bitcoin/signature.h>
+ #include <bitcoin/tx.h>
++#include <ccan/crypto/sha256/sha256.h>
+ #include <ccan/mem/mem.h>
+ #include <common/utils.h>
+ #include <secp256k1_schnorrsig.h>
+@@ -117,6 +120,95 @@ void sign_hash(const struct privkey *privkey,
+ 	assert(ok);
+ }
+ 
++/* BTG uses the BCH-style BIP143 digest with the fork-id in the high 24
++ * bits of the final sighash word.  libwally interprets bit 0x40 as
++ * ANYPREVOUT for Bitcoin, so keep this implementation local to the BTG
++ * chainparams and to the single supported mode, ALL|FORKID. */
++static bool chainparams_is_btg(const struct chainparams *cp)
++{
++	return cp && streq(cp->network_name, "btg-regtest")
++		&& cp->btg_forkid == 79;
++}
++
++enum sighash_type bitcoin_sighash_type_for_chainparams(const struct chainparams *cp)
++{
++	if (cp && streq(cp->network_name, "btg-regtest"))
++		return cp->btg_forkid == 79
++			? SIGHASH_ALL|SIGHASH_FORKID
++			: (enum sighash_type)0;
++	if (cp && cp->btg_forkid != 0)
++		return (enum sighash_type)0;
++	return SIGHASH_ALL;
++}
++
++static void sha256d_ctx(struct sha256_ctx *ctx, struct sha256 *out)
++{
++	struct sha256_double double_hash;
++
++	sha256_double_done(ctx, &double_hash);
++	*out = double_hash.sha;
++}
++
++static void btg_bip143_hash(const struct bitcoin_tx *tx, unsigned int in,
++			    const u8 *script, u32 forkid,
++			    struct sha256_double *dest)
++{
++	struct sha256 hash_prevouts, hash_sequence, hash_outputs;
++	struct sha256_ctx ctx;
++	u8 lenbuf[VARINT_MAX_LEN];
++	struct amount_sat amount;
++	size_t len;
++
++	assert(in < tx->wtx->num_inputs);
++	assert(forkid == 79);
++	assert(tx->psbt != NULL);
++	assert(script != NULL);
++
++	/* hashPrevouts = SHA256d(outpoint_0 || ... || outpoint_n) */
++	sha256_init(&ctx);
++	for (size_t i = 0; i < tx->wtx->num_inputs; i++) {
++		sha256_update(&ctx, tx->wtx->inputs[i].txhash,
++			      sizeof(tx->wtx->inputs[i].txhash));
++		sha256_le32(&ctx, tx->wtx->inputs[i].index);
++	}
++	sha256d_ctx(&ctx, &hash_prevouts);
++
++	/* hashSequence = SHA256d(sequence_0 || ... || sequence_n) */
++	sha256_init(&ctx);
++	for (size_t i = 0; i < tx->wtx->num_inputs; i++)
++		sha256_le32(&ctx, tx->wtx->inputs[i].sequence);
++	sha256d_ctx(&ctx, &hash_sequence);
++
++	/* hashOutputs = SHA256d(amount || varint(script length) || script)* */
++	sha256_init(&ctx);
++	for (size_t i = 0; i < tx->wtx->num_outputs; i++) {
++		sha256_le64(&ctx, tx->wtx->outputs[i].satoshi);
++		len = varint_put(lenbuf, tx->wtx->outputs[i].script_len);
++		sha256_update(&ctx, lenbuf, len);
++		sha256_update(&ctx, tx->wtx->outputs[i].script,
++			      tx->wtx->outputs[i].script_len);
++	}
++	sha256d_ctx(&ctx, &hash_outputs);
++
++	amount = psbt_input_get_amount(tx->psbt, in);
++	sha256_init(&ctx);
++	sha256_le32(&ctx, tx->wtx->version);
++	sha256_update(&ctx, hash_prevouts.u.u8, sizeof(hash_prevouts));
++	sha256_update(&ctx, hash_sequence.u.u8, sizeof(hash_sequence));
++	sha256_update(&ctx, tx->wtx->inputs[in].txhash,
++		      sizeof(tx->wtx->inputs[in].txhash));
++	sha256_le32(&ctx, tx->wtx->inputs[in].index);
++	len = varint_put(lenbuf, tal_bytelen(script));
++	sha256_update(&ctx, lenbuf, len);
++	sha256_update(&ctx, script, tal_bytelen(script));
++	sha256_le64(&ctx, amount.satoshis);
++	sha256_le32(&ctx, tx->wtx->inputs[in].sequence);
++	sha256_update(&ctx, hash_outputs.u.u8, sizeof(hash_outputs));
++	sha256_le32(&ctx, tx->wtx->locktime);
++	sha256_le32(&ctx, (forkid << 8) | (SIGHASH_ALL|SIGHASH_FORKID));
++	sha256_double_done(&ctx, dest);
++}
++
+ void bitcoin_tx_hash_for_sig(const struct bitcoin_tx *tx, unsigned int in,
+ 			     const u8 *script,
+ 			     enum sighash_type sighash_type,
+@@ -128,6 +220,15 @@ void bitcoin_tx_hash_for_sig(const struct bitcoin_tx *tx, unsigned int in,
+ 	struct amount_sat input_amt;
+ 	int flags = WALLY_TX_FLAG_USE_WITNESS;
+ 
++	if (tx->chainparams
++	    && streq(tx->chainparams->network_name, "btg-regtest")) {
++		assert(tx->chainparams->btg_forkid == 79);
++		assert(sighash_type == (SIGHASH_ALL|SIGHASH_FORKID));
++		btg_bip143_hash(tx, in, script, tx->chainparams->btg_forkid, dest);
++		return;
++	}
++	assert(sighash_type != (SIGHASH_ALL|SIGHASH_FORKID));
++
+ 	input_amt = psbt_input_get_amount(tx->psbt, in);
+ 	input_val_sats = input_amt.satoshis; /* Raw: type conversion */
+ 
+@@ -163,6 +264,9 @@ void sign_tx_input(const struct bitcoin_tx *tx,
+ 	const u8 *script = use_segwit ? witness_script : subscript;
+ 
+ 	assert(sighash_type_valid(sighash_type));
++	assert(chainparams_is_btg(tx->chainparams)
++	       ? sighash_type == (SIGHASH_ALL|SIGHASH_FORKID)
++	       : sighash_type != (SIGHASH_ALL|SIGHASH_FORKID));
+ 
+ 	sig->sighash_type = sighash_type;
+ 	bitcoin_tx_hash_for_sig(tx, in, script, sighash_type, &hash);
+@@ -202,8 +306,16 @@ bool check_tx_sig(const struct bitcoin_tx *tx, size_t input_num,
+ 	const u8 *script = use_segwit ? witness_script : redeemscript;
+ 	bool ret;
+ 
++	/* BTG only signs with ALL|FORKID. */
++	if (tx->chainparams
++	    && streq(tx->chainparams->network_name, "btg-regtest")) {
++		if (tx->chainparams->btg_forkid != 79
++		    || sig->sighash_type != (SIGHASH_ALL|SIGHASH_FORKID))
++			return false;
++	} else if (sig->sighash_type == (SIGHASH_ALL|SIGHASH_FORKID)) {
++		return false;
+ 	/* We only support a limited subset of sighash types. */
+-	if (sig->sighash_type != SIGHASH_ALL) {
++	} else if (sig->sighash_type != SIGHASH_ALL) {
+ 		if (!witness_script)
+ 			return false;
+ 		if (sig->sighash_type != (SIGHASH_SINGLE|SIGHASH_ANYONECANPAY))
+diff --git a/bitcoin/signature.h b/bitcoin/signature.h
+index 0cc0c7f92d85f2b688f2d96fc773211d8248569e..3d145ab898a5634fdd9d68c83992edcf7cb961bf 100644
+--- a/bitcoin/signature.h
++++ b/bitcoin/signature.h
+@@ -9,6 +9,7 @@ struct sha256;
+ struct sha256_double;
+ struct sha256_ctx;
+ struct bitcoin_tx;
++struct chainparams;
+ struct pubkey;
+ struct privkey;
+ struct bitcoin_tx_output;
+@@ -18,6 +19,7 @@ enum sighash_type {
+     SIGHASH_ALL = 1,
+     SIGHASH_NONE = 2,
+     SIGHASH_SINGLE = 3,
++    SIGHASH_FORKID = 0x40,
+     SIGHASH_ANYONECANPAY = 0x80
+ };
+ 
+@@ -37,6 +39,7 @@ static inline bool sighash_anyonecanpay(enum sighash_type sighash_type)
+ static inline bool sighash_type_valid(const enum sighash_type sighash_type)
+ {
+ 	return sighash_type == SIGHASH_ALL
++		|| sighash_type == (SIGHASH_ALL|SIGHASH_FORKID)
+ 		|| sighash_type == (SIGHASH_SINGLE|SIGHASH_ANYONECANPAY);
+ }
+ 
+@@ -58,6 +61,8 @@ struct bitcoin_signature {
+  * @sighash_type - sighash_type to hash for
+  * @dest - hash result
+  */
++enum sighash_type bitcoin_sighash_type_for_chainparams(const struct chainparams *cp);
++
+ void bitcoin_tx_hash_for_sig(const struct bitcoin_tx *tx, unsigned int in,
+ 			     const u8 *script,
+ 			     enum sighash_type sighash_type,
+diff --git a/bitcoin/test/fixtures/regtest-block-1999.hex b/bitcoin/test/fixtures/regtest-block-1999.hex
+old mode 100755
+new mode 100644
+diff --git a/bitcoin/test/fixtures/regtest-block-2000.hex b/bitcoin/test/fixtures/regtest-block-2000.hex
+old mode 100755
+new mode 100644
+diff --git a/bitcoin/test/fixtures/regtest-block-2001.hex b/bitcoin/test/fixtures/regtest-block-2001.hex
+old mode 100755
+new mode 100644
+diff --git a/bitcoin/test/run-btg-forkid.c b/bitcoin/test/run-btg-forkid.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b5394839bbd306084cd091e0f4a176ba10b4100
+--- /dev/null
++++ b/bitcoin/test/run-btg-forkid.c
+@@ -0,0 +1,140 @@
++#include "config.h"
++#include "../signature.h"
++#include "../tx.h"
++#include "../psbt.h"
++#include "../pubkey.h"
++#include <assert.h>
++#include <ccan/mem/mem.h>
++#include <ccan/str/hex/hex.h>
++#include <common/setup.h>
++#include <common/utils.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* Independent vectors from evidence/forkid-v0-04.json. */
++static const char *p2wpkh_tx =
++	"0200000001653c5c6e96a1421f7fdbfe0af65f1b1d786cd1e1d1f39484c9e6fd96152083f6"
++	"0000000000fdffffff01f0b9f50500000000160014e8b5f0dc24240170bbf554f2242e2025aaa697f800000000";
++static const char *p2wpkh_prevout =
++	"00142fbd32c8dd59ee7c17e66cb6ebea7e9846c3040f";
++static const char *p2wpkh_scriptcode =
++	"76a9142fbd32c8dd59ee7c17e66cb6ebea7e9846c3040f88ac";
++static const char *p2wpkh_digest =
++	"66bbf009606511ae5d2c3c153dcaef1ccd512fa6b6e1aadf327ccc979e8c03c9";
++static const char *p2wpkh_wrong_amount_digest =
++	"180f9c9237c46f995d145741fa0ec2d4c764866aa4c2a4602c9252ed775a5002";
++static const char *p2wpkh_sig =
++	"3045022100fd292f96ddc555af7d5d9d84536ba75cea9d15faaa1f69a8619a32f812af2a18"
++	"022056042611f5c155ceb107645bcae8f1207d6efadeb49d0b84675211e50ce8c15941";
++static const char *p2wpkh_pubkey =
++	"026a245bf6dc698504c89a20cfded60853152b695336c28063b61c65cbd269e6b4";
++
++static const char *p2wsh_tx =
++	"0200000001653c5c6e96a1421f7fdbfe0af65f1b1d786cd1e1d1f39484c9e6fd96152083f6"
++	"0100000000fdffffff01f0b9f50500000000160014e8b5f0dc24240170bbf554f2242e2025aaa697f800000000";
++static const char *p2wsh_prevout =
++	"00203040b60d96a9839a1f10ee44cecd520da79e266887f6ffffa6f8e852cf1b428e";
++static const char *p2wsh_scriptcode =
++	"5221026a245bf6dc698504c89a20cfded60853152b695336c28063b61c65cbd269e6b4"
++	"2103f13ada95103c4537305e691e74e9a4a8dd647e711a95e73cb62dc6018cfd87b852ae";
++static const char *p2wsh_digest =
++	"e354cdef91dd64526b9d1060348c62a5b7d70b16f43618814d5913b252da599a";
++
++static void check_digest(const char *raw_tx, unsigned int input,
++			 const char *prevout, const char *scriptcode,
++			 u64 amount, const char *expected)
++{
++	struct bitcoin_tx *tx;
++	struct sha256_double digest;
++	u8 *prevout_script, *code, *want;
++
++	tx = bitcoin_tx_from_hex(tmpctx, raw_tx, strlen(raw_tx));
++	assert(tx);
++	tx->chainparams = chainparams;
++	prevout_script = tal_hexdata(tmpctx, prevout, strlen(prevout));
++	code = tal_hexdata(tmpctx, scriptcode, strlen(scriptcode));
++	want = tal_hexdata(tmpctx, expected, strlen(expected));
++	psbt_input_set_wit_utxo(tx->psbt, input, prevout_script,
++				amount_sat(amount));
++	bitcoin_tx_hash_for_sig(tx, input, code,
++				SIGHASH_ALL|SIGHASH_FORKID, &digest);
++	if (!memeq(digest.sha.u.u8, sizeof(digest.sha.u.u8),
++		   want, tal_bytelen(want))) {
++		fprintf(stderr, "digest mismatch: got %s expected %s\n",
++			tal_hexstr(tmpctx, digest.sha.u.u8,
++				  sizeof(digest.sha.u.u8)), expected);
++		abort();
++	}
++}
++
++int main(int argc, char *argv[])
++{
++	struct bitcoin_tx *tx;
++	struct bitcoin_signature wrong_mode = { .sighash_type = SIGHASH_ALL };
++	struct pubkey unused_key, pubkey;
++	const struct chainparams bad_forkid = {
++		.network_name = "btg-regtest",
++		.btg_forkid = 78,
++	};
++	struct bitcoin_signature sig;
++	u8 *sig_bytes;
++	struct wally_tx *final_tx;
++
++	common_setup(argv[0]);
++	chainparams = chainparams_for_network("btg-regtest");
++	assert(chainparams);
++	assert(bitcoin_sighash_type_for_chainparams(chainparams)
++	       == (SIGHASH_ALL|SIGHASH_FORKID));
++	assert(bitcoin_sighash_type_for_chainparams(&bad_forkid) == 0);
++	assert(bitcoin_sighash_type_for_chainparams(
++		chainparams_for_network("bitcoin")) == SIGHASH_ALL);
++
++	check_digest(p2wpkh_tx, 0, p2wpkh_prevout, p2wpkh_scriptcode,
++		     100000000, p2wpkh_digest);
++	check_digest(p2wpkh_tx, 0, p2wpkh_prevout, p2wpkh_scriptcode,
++		     100000001, p2wpkh_wrong_amount_digest);
++	check_digest(p2wsh_tx, 0, p2wsh_prevout, p2wsh_scriptcode,
++		     100000000, p2wsh_digest);
++
++	tx = bitcoin_tx_from_hex(tmpctx, p2wpkh_tx, strlen(p2wpkh_tx));
++	tx->chainparams = chainparams;
++	psbt_input_set_wit_utxo(tx->psbt, 0,
++				tal_hexdata(tmpctx, p2wpkh_prevout,
++					    strlen(p2wpkh_prevout)),
++				amount_sat(100000000));
++	sig_bytes = tal_hexdata(tmpctx, p2wpkh_sig, strlen(p2wpkh_sig));
++	assert(signature_from_der(sig_bytes, tal_bytelen(sig_bytes), &sig));
++	assert(sig.sighash_type == (SIGHASH_ALL|SIGHASH_FORKID));
++	assert(pubkey_from_der(tal_hexdata(tmpctx, p2wpkh_pubkey,
++					   strlen(p2wpkh_pubkey)),
++			       strlen(p2wpkh_pubkey) / 2, &pubkey));
++	assert(psbt_input_set_signature(tx->psbt, 0, &pubkey, &sig));
++	assert(psbt_finalize(tx->psbt));
++	final_tx = psbt_final_tx(tmpctx, tx->psbt);
++	assert(final_tx && final_tx->inputs[0].witness);
++	assert(final_tx->inputs[0].witness->num_items == 2);
++	assert(final_tx->inputs[0].witness->items[0].witness_len > 0);
++	assert(final_tx->inputs[0].witness->items[0].witness[
++		final_tx->inputs[0].witness->items[0].witness_len - 1] == 0x41);
++	u8 *pubkey_bytes = tal_hexdata(tmpctx, p2wpkh_pubkey,
++					 strlen(p2wpkh_pubkey));
++	assert(memeq(final_tx->inputs[0].witness->items[1].witness,
++		     final_tx->inputs[0].witness->items[1].witness_len,
++		     pubkey_bytes, PUBKEY_CMPR_LEN));
++
++	tx = bitcoin_tx_from_hex(tmpctx, p2wpkh_tx, strlen(p2wpkh_tx));
++	tx->chainparams = chainparams;
++	psbt_input_set_wit_utxo(tx->psbt, 0,
++				tal_hexdata(tmpctx, p2wpkh_prevout,
++					    strlen(p2wpkh_prevout)),
++				amount_sat(100000000));
++	memset(&unused_key, 0, sizeof(unused_key));
++	assert(!check_tx_sig(tx, 0, NULL,
++			     tal_hexdata(tmpctx, p2wpkh_scriptcode,
++					 strlen(p2wpkh_scriptcode)),
++			     &unused_key, &wrong_mode));
++
++	common_shutdown();
++	return 0;
++}
+diff --git a/channeld/channeld.c b/channeld/channeld.c
+index 8c561883337d01ff7825c8f5a96b8f800ff0216f..4658d6c01938ffd7e0272fb23ba84b88e3d3d492 100644
+--- a/channeld/channeld.c
++++ b/channeld/channeld.c
+@@ -1177,7 +1177,7 @@ static struct bitcoin_signature *unraw_sigs(const tal_t *ctx,
+ 		if (option_anchor_outputs)
+ 			sigs[i].sighash_type = SIGHASH_SINGLE|SIGHASH_ANYONECANPAY;
+ 		else
+-			sigs[i].sighash_type = SIGHASH_ALL;
++			sigs[i].sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 	}
+ 	return sigs;
+ }
+@@ -2213,7 +2213,7 @@ static struct commitsig_info *handle_peer_commit_sig(struct peer *peer,
+ 	}
+ 
+ 	/* SIGHASH_ALL is implied. */
+-	commit_sig.sighash_type = SIGHASH_ALL;
++	commit_sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 	htlc_sigs = unraw_sigs(tmpctx, raw_sigs,
+ 			       channel_has_anchors(peer->channel));
+ 
+@@ -3974,7 +3974,7 @@ static void resume_splice_negotiation(struct peer *peer,
+ 	/* BOLT-a8b9f495cac28124c69cc5ee429f9ef2bacb9921 #2:
+ 	 * Both nodes:
+ 	 *   - MUST sign the transaction using SIGHASH_ALL */
+-	splice_sig.sighash_type = SIGHASH_ALL;
++	splice_sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 
+ 	bitcoin_tx = bitcoin_tx_with_psbt(tmpctx, current_psbt);
+ 
+@@ -4107,7 +4107,7 @@ static void resume_splice_negotiation(struct peer *peer,
+ 		/* BOLT-a8b9f495cac28124c69cc5ee429f9ef2bacb9921 #2:
+ 		 * Both nodes:
+ 		 *   - MUST sign the transaction using SIGHASH_ALL */
+-		their_sig->sighash_type = SIGHASH_ALL;
++		their_sig->sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 		their_sig->s = *their_txsigs_tlvs->shared_input_signature;
+ 
+ 		/* Set the commit_sig on the commitment tx psbt */
+@@ -4783,7 +4783,7 @@ static void splice_initiator_user_finalized(struct peer *peer)
+ 	 * we can build a complete `tx_signatures` message when there are two
+ 	 * or more shared outputs between mulitple peers */
+ 
+-	splice_sig.sighash_type = SIGHASH_ALL;
++	splice_sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 
+ 	bitcoin_tx = bitcoin_tx_with_psbt(tmpctx, ictx->current_psbt);
+ 
+diff --git a/channeld/inflight.c b/channeld/inflight.c
+index 475e6698fdecceca55543d36cd7fbcca6d186d65..1fd0f2d71bd3c5189b044de479d283404c928ca0 100644
+--- a/channeld/inflight.c
++++ b/channeld/inflight.c
+@@ -1,6 +1,7 @@
+ #include "config.h"
+ #include <bitcoin/psbt.h>
+ #include <bitcoin/short_channel_id.h>
++#include <bitcoin/signature.h>
+ #include <channeld/inflight.h>
+ #include <wire/wire.h>
+ 
+@@ -18,6 +19,10 @@ struct inflight *fromwire_inflight(const tal_t *ctx, const u8 **cursor, size_t *
+ 	if(has_tx) {
+ 		inflight->last_tx = fromwire_bitcoin_tx(inflight, cursor, max);
+ 		fromwire_bitcoin_signature(cursor, max, &inflight->last_sig);
++		if (inflight->last_sig.sighash_type
++		    != bitcoin_sighash_type_for_chainparams(
++			    inflight->last_tx->chainparams))
++			fromwire_fail(cursor, max);
+ 	}
+ 	else {
+ 		inflight->last_tx = NULL;
+diff --git a/closingd/closingd.c b/closingd/closingd.c
+index 76a33343fc704de658606997907f7469e9432618..1985a4e237b8140ab79110338c43432cd770d9c0 100644
+--- a/closingd/closingd.c
++++ b/closingd/closingd.c
+@@ -208,7 +208,7 @@ static void send_offer(struct per_peer_state *pps,
+ 	} else
+ 		close_tlvs = NULL;
+ 
+-	assert(our_sig.sighash_type == SIGHASH_ALL);
++	assert(our_sig.sighash_type == bitcoin_sighash_type_for_chainparams(chainparams));
+ 	msg = towire_closing_signed(NULL, channel_id, fee_to_offer, &our_sig.s,
+ 				    close_tlvs);
+ 
+@@ -287,7 +287,7 @@ receive_offer(struct per_peer_state *pps,
+ 			msg = tal_free(msg);
+ 	} while (!msg);
+ 
+-	their_sig.sighash_type = SIGHASH_ALL;
++	their_sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 	if (!fromwire_closing_signed(msg, msg, &their_channel_id,
+ 				     &received_fee, &their_sig.s,
+ 				     &close_tlvs))
+diff --git a/common/psbt_internal.c b/common/psbt_internal.c
+index 13fcf29d34f182d20028da7ef711ae38b78bbf88..5c376dbb224d6d28b630340fd3fbfd7ae08e33f7 100644
+--- a/common/psbt_internal.c
++++ b/common/psbt_internal.c
+@@ -3,6 +3,7 @@
+ #include <bitcoin/psbt.h>
+ #include <bitcoin/pubkey.h>
+ #include <bitcoin/script.h>
++#include <bitcoin/signature.h>
+ #include <ccan/tal/str/str.h>
+ #include <common/psbt_internal.h>
+ #include <common/psbt_open.h>
+@@ -240,7 +241,8 @@ psbt_to_witnesses(const tal_t *ctx,
+ /* A P2WPKH witness is always a signature and a compressed pubkey.
+  * No byte cap: the shape is fixed. */
+ static const char *check_p2wpkh_witness(const tal_t *ctx,
+-					const struct witness_element *elems)
++					const struct witness_element *elems,
++					enum sighash_type sighash_type)
+ {
+ 	size_t n = tal_count(elems);
+ 
+@@ -256,10 +258,11 @@ static const char *check_p2wpkh_witness(const tal_t *ctx,
+ 			       "P2WPKH public key is %zu bytes",
+ 			       elems[1].len);
+ 	/* Sighash byte sits after the DER signature. No interpreter. */
+-	if (elems[0].len == 0 || elems[0].data[elems[0].len - 1] != SIGHASH_ALL)
++	if (elems[0].len == 0
++	    || elems[0].data[elems[0].len - 1] != sighash_type)
+ 		return tal_fmt(ctx,
+ 			       "witness is non-standard: "
+-			       "P2WPKH signature is not SIGHASH_ALL");
++			       "P2WPKH signature uses the wrong sighash type");
+ 	return NULL;
+ }
+ 
+@@ -381,11 +384,18 @@ const char *check_tx_signatures_witness(const tal_t *ctx,
+ 
+ 	script = spent_scriptpubkey(in, &script_len);
+ 	if (script && is_p2wpkh(script, script_len, NULL))
+-		return check_p2wpkh_witness(ctx, elems);
+-	if (script && is_p2wsh(script, script_len, NULL))
++		return check_p2wpkh_witness(ctx, elems,
++					   bitcoin_sighash_type_for_chainparams(chainparams));
++	if (script && is_p2wsh(script, script_len, NULL)) {
++		if (chainparams && streq(chainparams->network_name, "btg-regtest"))
++			return tal_fmt(ctx, "BTG funding witness supports only P2WPKH");
+ 		return check_p2wsh_witness(ctx, elems);
+-	if (script && is_p2tr(script, script_len, NULL))
++	}
++	if (script && is_p2tr(script, script_len, NULL)) {
++		if (chainparams && streq(chainparams->network_name, "btg-regtest"))
++			return tal_fmt(ctx, "BTG funding witness supports only P2WPKH");
+ 		return check_p2tr_witness(ctx, elems);
++	}
+ 
+ 	return tal_fmt(ctx,
+ 		       "witness is non-standard: "
+diff --git a/hsmd/libhsmd.c b/hsmd/libhsmd.c
+index 9e48a362a4dbc4a188d0766fa2c711166dee51b3..50cbf170fefaa7ec8b1d24a244984dd14c1c98a1 100644
+--- a/hsmd/libhsmd.c
++++ b/hsmd/libhsmd.c
+@@ -24,6 +24,7 @@
+ #include <wally_bip32.h>
+ #include <wally_bip39.h>
+ #include <wally_psbt.h>
++#include <wally_psbt_members.h>
+ 
+ /* The negotiated protocol version ends up in here. */
+ u64 hsmd_mutual_version;
+@@ -550,9 +551,102 @@ static void hsm_key_for_utxo(struct privkey *privkey, struct pubkey *pubkey,
+ 	}
+ }
+ 
++/* Confirm that the PSBT prevout is the exact UTXO known to the HSM. */
++static bool btg_psbt_prevout_matches(const struct wally_tx_output *output,
++				     const struct hsm_utxo *utxo)
++{
++	return output && output->script
++		&& output->satoshi == utxo->amount.satoshis
++		&& tal_bytelen(utxo->scriptPubkey) == output->script_len
++		&& memeq(output->script, output->script_len,
++			utxo->scriptPubkey, tal_bytelen(utxo->scriptPubkey));
++}
++
++/* BTG's ForkID path supports only HSM-owned native P2WPKH wallet UTXOs.
++ * Keep Wally's PSBT encoding/finalization, but do not route 0x41 through its
++ * Bitcoin sighash implementation (where bit 0x40 means ANYPREVOUT). */
++static const char *sign_btg_wallet_input(const struct chainparams *cp,
++					 struct wally_psbt *psbt, size_t in,
++					 const struct hsm_utxo *utxo,
++					 const struct privkey *privkey,
++					 const struct pubkey *pubkey)
++{
++	const struct wally_psbt_input *input = &psbt->inputs[in];
++	const struct wally_tx_output *prevout = NULL;
++	struct wally_tx *wtx;
++	u8 prevtxid[WALLY_TXHASH_LEN];
++	int wally_err;
++	struct bitcoin_tx tx;
++	struct bitcoin_signature sig;
++	u8 *our_script, *scriptcode;
++	size_t witness_script_len;
++
++	if (!utxo->scriptPubkey
++	    || !is_p2wpkh(utxo->scriptPubkey, tal_bytelen(utxo->scriptPubkey), NULL))
++		return "BTG ForkID wallet signing only supports native P2WPKH UTXOs";
++	/* PSBTv2 stores the unsigned transaction in per-input/output fields,
++	 * so ask Wally to assemble it instead of requiring psbt->tx (which is
++	 * normally NULL for CLN's internal v2 PSBTs). */
++	tal_wally_start();
++	wally_err = wally_psbt_extract(psbt, WALLY_PSBT_EXTRACT_NON_FINAL, &wtx);
++	if (wally_err != WALLY_OK) {
++		tal_wally_end(psbt);
++		return "Could not extract unsigned transaction from PSBT";
++	}
++	tal_wally_end_onto(tmpctx, wtx, struct wally_tx);
++	if (in >= wtx->num_inputs
++	    || input->index != wtx->inputs[in].index
++	    || memcmp(input->txhash, wtx->inputs[in].txhash,
++		      sizeof(input->txhash)) != 0)
++		return "PSBT input and global transaction outpoints differ";
++	if (input->witness_utxo)
++		prevout = input->witness_utxo;
++	if (input->utxo) {
++		if (input->index >= input->utxo->num_outputs)
++			return "PSBT non-witness UTXO output index is invalid";
++		tal_wally_start();
++		wally_err = wally_tx_get_txid(input->utxo, prevtxid, sizeof(prevtxid));
++		tal_wally_end(psbt);
++		if (wally_err != WALLY_OK
++		    || memcmp(prevtxid, input->txhash, sizeof(prevtxid)) != 0)
++			return "PSBT non-witness UTXO txid does not match input outpoint";
++		if (!btg_psbt_prevout_matches(&input->utxo->outputs[input->index], utxo))
++			return "PSBT non-witness UTXO does not match HSM UTXO";
++		if (prevout && !btg_psbt_prevout_matches(prevout, utxo))
++			return "PSBT witness UTXO does not match HSM UTXO";
++		prevout = &input->utxo->outputs[input->index];
++	}
++	if (!prevout || !btg_psbt_prevout_matches(prevout, utxo))
++		return "PSBT UTXO does not match HSM UTXO";
++	tal_wally_start();
++	if (wally_psbt_get_input_witness_script_len(psbt, in,
++						     &witness_script_len) != WALLY_OK) {
++		tal_wally_end(psbt);
++		return "Could not inspect PSBT witness script";
++	}
++	tal_wally_end(psbt);
++	if (witness_script_len != 0)
++		return "BTG P2WPKH input must not contain a witness script";
++
++	our_script = scriptpubkey_p2wpkh(tmpctx, pubkey);
++	if (!memeq(our_script, tal_bytelen(our_script),
++		  utxo->scriptPubkey, tal_bytelen(utxo->scriptPubkey)))
++		return "HSM key does not match the BTG wallet UTXO script";
++	scriptcode = p2wpkh_scriptcode(tmpctx, pubkey);
++	tx.wtx = wtx;
++	tx.psbt = psbt;
++	tx.chainparams = cp;
++	sign_tx_input(&tx, in, NULL, scriptcode, privkey, pubkey,
++		      SIGHASH_ALL|SIGHASH_FORKID, &sig);
++	if (!psbt_input_set_signature(psbt, in, pubkey, &sig))
++		return "Could not add BTG ForkID signature to PSBT";
++	return NULL;
++}
++
+ /* Find our inputs by the pubkey associated with the inputs, and
+- * add a partial sig for each.  Returns NULL, or why libwally refused. */
+-static const char *sign_our_inputs(struct hsm_utxo **utxos,
++ * add a partial sig for each.  Returns NULL, or why signing failed. */
++static const char *sign_our_inputs(const struct chainparams *cp,
++				   struct hsm_utxo **utxos,
+ 				   struct wally_psbt *psbt)
+ {
+ 	bool is_cache_enabled = false;
+@@ -593,27 +687,38 @@ static const char *sign_our_inputs(struct hsm_utxo **utxos,
+ 							scriptpubkey_p2wsh(psbt, wscript),
+ 							utxo->amount);
+ 			}
+-			tal_wally_start();
+-			if (!is_cache_enabled) {
+-				/* Enable caching signature sub-hashes */
+-				wally_psbt_signing_cache_enable(psbt, 0);
+-				is_cache_enabled = true;
+-			}
+-
+ 			/* We watch for pre-taproot variable-length sigs */
+ 			needed_sig = (psbt->inputs[j].signatures.num_items == 0);
+ 
+-			if (wally_psbt_sign(psbt, privkey.secret.data,
+-					    sizeof(privkey.secret.data),
+-					    EC_FLAG_GRIND_R) != WALLY_OK) {
++			if (cp && streq(cp->network_name, "btg-regtest")) {
++				if (cp->btg_forkid != 79)
++					return "Unsupported BTG ForkID parameters";
++				const char *err = sign_btg_wallet_input(cp, psbt, j, utxo,
++									 &privkey, &pubkey);
++				if (err) {
++					psbt_set_version(psbt, 0);
++					return err;
++				}
++			} else {
++				tal_wally_start();
++				if (!is_cache_enabled) {
++					/* Enable caching signature sub-hashes */
++					wally_psbt_signing_cache_enable(psbt, 0);
++					is_cache_enabled = true;
++				}
++				if (wally_psbt_sign(psbt, privkey.secret.data,
++						    sizeof(privkey.secret.data),
++						    EC_FLAG_GRIND_R) != WALLY_OK) {
++					tal_wally_end(psbt);
++					/* Converting to v0 for log consumption */
++					psbt_set_version(psbt, 0);
++					return tal_fmt(tmpctx,
++						       "Received wally_err attempting to "
++						       "sign input %zu with key %s. PSBT: %s",
++						       j, fmt_pubkey(tmpctx, &pubkey),
++						       fmt_wally_psbt(tmpctx, psbt));
++				}
+ 				tal_wally_end(psbt);
+-				/* Converting to v0 for log consumption */
+-				psbt_set_version(psbt, 0);
+-				return tal_fmt(tmpctx,
+-					       "Received wally_err attempting to "
+-					       "sign input %zu with key %s. PSBT: %s",
+-					       j, fmt_pubkey(tmpctx, &pubkey),
+-					       fmt_wally_psbt(tmpctx, psbt));
+ 			}
+ 			if (dev_warn_on_overgrind
+ 			    && needed_sig
+@@ -623,7 +728,6 @@ static const char *sign_our_inputs(struct hsm_utxo **utxos,
+ 						"overgrind: short signature length %zu",
+ 						psbt->inputs[j].signatures.items[0].value_len);
+ 			}
+-			tal_wally_end(psbt);
+ 		}
+ 	}
+ 	return NULL;
+@@ -1408,7 +1512,7 @@ static u8 *handle_sign_withdrawal_tx(struct hsmd_client *c, const u8 *msg_in)
+ 
+ 	/* From signpsbt, so not our bug: return it unsigned rather than die. */
+ 	unsigned_psbt = clone_psbt(tmpctx, psbt);
+-	err = sign_our_inputs(utxos, psbt);
++	err = sign_our_inputs(c->chainparams, utxos, psbt);
+ 	if (err) {
+ 		hsmd_status_fmt(LOG_UNUSUAL, NULL, "Not signing PSBT: %s", err);
+ 		psbt = unsigned_psbt;
+@@ -1446,7 +1550,7 @@ static u8 *handle_sign_mutual_close_tx(struct hsmd_client *c, const u8 *msg_in)
+ 	sign_tx_input(tx, 0, NULL, funding_wscript,
+ 		      &secrets.funding_privkey,
+ 		      &local_funding_pubkey,
+-		      SIGHASH_ALL, &sig);
++		      bitcoin_sighash_type_for_chainparams(tx->chainparams), &sig);
+ 	check_overgrind(&sig);
+ 
+ 	return towire_hsmd_sign_tx_reply(NULL, &sig);
+@@ -1481,7 +1585,7 @@ static u8 *handle_sign_splice_tx(struct hsmd_client *c, const u8 *msg_in)
+ 	sign_tx_input(tx, input_index, NULL, funding_wscript,
+ 		      &secrets.funding_privkey,
+ 		      &local_funding_pubkey,
+-		      SIGHASH_ALL, &sig);
++		      bitcoin_sighash_type_for_chainparams(tx->chainparams), &sig);
+ 	check_overgrind(&sig);
+ 
+ 	return towire_hsmd_sign_tx_reply(NULL, &sig);
+@@ -1551,6 +1655,11 @@ static u8 *do_sign_local_htlc_tx(struct hsmd_client *c,
+ 
+ 	/* FIXME: Check that output script is correct! */
+ 
++	if (tx->chainparams && streq(tx->chainparams->network_name, "btg-regtest")
++	    && tx->chainparams->btg_forkid == 79 && option_anchor_outputs)
++		return hsmd_status_bad_request(c, msg_in,
++					       "Anchor sighash mode is unsupported on BTG");
++
+ 	/* BOLT #5:
+ 	 * Otherwise, `SIGHASH_SINGLE|SIGHASH_ANYONECANPAY` MUST be used on the
+ 	 * HTLC signatures received from the peer, as this allows HTLC transactions to be combined with
+@@ -1558,7 +1667,7 @@ static u8 *do_sign_local_htlc_tx(struct hsmd_client *c,
+ 	 * anyone can attach additional inputs and outputs to the tx
+ 	 */
+ 	sign_tx_input(tx, input_num, NULL, wscript, &htlc_privkey, &htlc_pubkey,
+-		      SIGHASH_ALL, &sig);
++		      bitcoin_sighash_type_for_chainparams(tx->chainparams), &sig);
+ 	check_overgrind(&sig);
+ 
+ 	return towire_hsmd_sign_tx_reply(NULL, &sig);
+@@ -1633,7 +1742,7 @@ static u8 *handle_sign_remote_htlc_tx(struct hsmd_client *c, const u8 *msg_in)
+ 	sign_tx_input(tx, 0, NULL, wscript, &htlc_privkey, &htlc_pubkey,
+ 		      option_anchor_outputs
+ 		      ? (SIGHASH_SINGLE|SIGHASH_ANYONECANPAY)
+-		      : SIGHASH_ALL, &sig);
++		      : bitcoin_sighash_type_for_chainparams(tx->chainparams), &sig);
+ 	check_overgrind(&sig);
+ 
+ 	return towire_hsmd_sign_tx_reply(NULL, &sig);
+@@ -1690,7 +1799,7 @@ static u8 *handle_sign_remote_commitment_tx(struct hsmd_client *c, const u8 *msg
+ 	sign_tx_input(tx, 0, NULL, funding_wscript,
+ 		      &secrets.funding_privkey,
+ 		      &local_funding_pubkey,
+-		      SIGHASH_ALL,
++		      bitcoin_sighash_type_for_chainparams(tx->chainparams),
+ 		      &sig);
+ 	check_overgrind(&sig);
+ 
+@@ -1736,7 +1845,7 @@ static u8 *do_sign_penalty_to_us(struct hsmd_client *c,
+ 		    c, msg_in, "Failed deriving revocation privkey");
+ 
+ 	return handle_sign_to_us_tx(c, msg_in, input_num, tx, &privkey, wscript,
+-				    SIGHASH_ALL);
++				    bitcoin_sighash_type_for_chainparams(tx->chainparams));
+ }
+ 
+ /*~ Called from channeld: used by watchtower code. */
+@@ -1793,8 +1902,13 @@ static u8 *handle_sign_anchorspend(struct hsmd_client *c, const u8 *msg_in)
+ 					    &peer_id, &dbid, &utxos, &psbt))
+ 		return hsmd_status_malformed_request(c, msg_in);
+ 
++	if (c->chainparams
++	    && streq(c->chainparams->network_name, "btg-regtest"))
++		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR,
++				   "Anchor spends are unsupported on BTG");
++
+ 	/* Sign all the UTXOs */
+-	err = sign_our_inputs(utxos, psbt);
++	err = sign_our_inputs(c->chainparams, utxos, psbt);
+ 	if (err)
+ 		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR, "%s", err);
+ 
+@@ -1844,7 +1958,7 @@ static u8 *handle_sign_htlc_tx_mingle(struct hsmd_client *c, const u8 *msg_in)
+ 
+ 	/* Sign all the UTXOs (lightningd gets the htlc input signed
+ 	 * separately, using hsmd_sign_any_local_htlc_tx) */
+-	err = sign_our_inputs(utxos, psbt);
++	err = sign_our_inputs(c->chainparams, utxos, psbt);
+ 	if (err)
+ 		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR, "%s", err);
+ 
+@@ -1901,7 +2015,7 @@ static u8 *handle_sign_commitment_tx(struct hsmd_client *c, const u8 *msg_in)
+ 	sign_tx_input(tx, 0, NULL, funding_wscript,
+ 		      &secrets.funding_privkey,
+ 		      &local_funding_pubkey,
+-		      SIGHASH_ALL,
++		      bitcoin_sighash_type_for_chainparams(tx->chainparams),
+ 		      &sig);
+ 	check_overgrind(&sig);
+ 
+@@ -2047,7 +2161,7 @@ static u8 *do_sign_remote_htlc_to_us(struct hsmd_client *c,
+ 	/* This is a direct sweep, not an HTLC tx, and we're the only
+ 	 * signer, so we use SIGHASH_ALL */
+ 	return handle_sign_to_us_tx(c, msg_in, input_num, tx, &privkey, wscript,
+-				    SIGHASH_ALL);
++				    bitcoin_sighash_type_for_chainparams(tx->chainparams));
+ }
+ 
+ /*~ When called by onchaind */
+@@ -2142,7 +2256,7 @@ static u8 *do_sign_delayed_payment_to_us(struct hsmd_client *c,
+ 					       "failed deriving privkey");
+ 
+ 	return handle_sign_to_us_tx(c, msg_in, input_num, tx, &privkey, wscript,
+-				    SIGHASH_ALL);
++				    bitcoin_sighash_type_for_chainparams(tx->chainparams));
+ }
+ 
+ /*~ When called by onchaind */
+diff --git a/openingd/dualopend.c b/openingd/dualopend.c
+index 9689a080b91ee90dae157d21b34b956016b79fab..42799f6c320ad41ee49674dbf66348c9adeccfb5 100644
+--- a/openingd/dualopend.c
++++ b/openingd/dualopend.c
+@@ -1219,7 +1219,7 @@ static u8 *msg_for_remote_commit(const tal_t *ctx,
+ 				&state->our_funding_pubkey));
+ 
+ 
+-	assert(local_sig.sighash_type == SIGHASH_ALL);
++	assert(local_sig.sighash_type == bitcoin_sighash_type_for_chainparams(chainparams));
+ 
+ 	if (pbase && direct_outputs[LOCAL])
+ 		*pbase = penalty_base_new(ctx, 0, remote_commit,
+@@ -1279,7 +1279,7 @@ static char *do_commit_signed_received(const tal_t *ctx,
+ 		open_err_fatal(state, "Parsing commitment signed %s",
+ 			       tal_hex(tmpctx, msg));
+ 
+-	remote_sig->sighash_type = SIGHASH_ALL;
++	remote_sig->sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 	check_channel_id(state, &cid, &state->channel_id);
+ 
+ 	if (htlc_sigs != NULL)
+diff --git a/openingd/openingd.c b/openingd/openingd.c
+index a682594fc93a518782908261aac489535a06e599..03dde47a75849e17476179e3e7ed6cf0faa73aa7 100644
+--- a/openingd/openingd.c
++++ b/openingd/openingd.c
+@@ -696,7 +696,7 @@ static bool funder_finalize_channel_setup(struct state *state,
+ 	if (!msg)
+ 		goto fail;
+ 
+-	sig->sighash_type = SIGHASH_ALL;
++	sig->sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 	if (!fromwire_funding_signed(msg, &id_in, &sig->s))
+ 		peer_failed_err(state->pps, &state->channel_id,
+ 				"Parsing funding_signed: %s", tal_hex(msg, msg));
+@@ -1106,7 +1106,7 @@ static u8 *fundee_channel(struct state *state, const u8 *open_channel_msg)
+ 
+ 	/* The message should be "funding_created" which tells us what funding
+ 	 * tx they generated; the sighash type is implied, so we set it here. */
+-	theirsig.sighash_type = SIGHASH_ALL;
++	theirsig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 	if (!fromwire_funding_created(msg, &id_in,
+ 				      &state->funding.txid,
+ 				      &funding_txout,
+@@ -1270,7 +1270,7 @@ static u8 *fundee_channel(struct state *state, const u8 *open_channel_msg)
+ 
+ 	/* We don't send this ourselves: channeld does, because master needs
+ 	 * to save state to disk before doing so. */
+-	assert(sig.sighash_type == SIGHASH_ALL);
++	assert(sig.sighash_type == bitcoin_sighash_type_for_chainparams(chainparams));
+ 	msg = towire_funding_signed(state, &state->channel_id, &sig.s);
+ 
+ 	if (direct_outputs[LOCAL] != NULL)
+diff --git a/wallet/db.c b/wallet/db.c
+index 9695bd5e69f558c1f0b9aece4d05de22ba519961..ae20689f6fbdddc21045e03017b2dd3ec6053f3e 100644
+--- a/wallet/db.c
++++ b/wallet/db.c
+@@ -436,7 +436,7 @@ migrate_inflight_last_tx_to_psbt(struct lightningd *ld, struct db *db)
+ 		if (!db_col_signature(stmt, "inflight.last_sig", &last_sig.s))
+ 			abort();
+ 
+-		last_sig.sighash_type = SIGHASH_ALL;
++		last_sig.sighash_type = bitcoin_sighash_type_for_chainparams(last_tx->chainparams);
+ 		if (!psbt_input_set_signature(last_tx->psbt, 0,
+ 					      &remote_funding_pubkey, &last_sig))
+ 			abort();
+@@ -544,7 +544,7 @@ void migrate_last_tx_to_psbt(struct lightningd *ld, struct db *db)
+ 		if (!db_col_signature(stmt, "c.last_sig", &last_sig.s))
+ 			abort();
+ 
+-		last_sig.sighash_type = SIGHASH_ALL;
++		last_sig.sighash_type = bitcoin_sighash_type_for_chainparams(last_tx->chainparams);
+ 		if (!psbt_input_set_signature(last_tx->psbt, 0,
+ 					      &remote_funding_pubkey, &last_sig))
+ 			abort();
+diff --git a/wallet/psbt_fixup.c b/wallet/psbt_fixup.c
+index 1c15946ceb5f5378c5b29001c5c25fec368f8178..3a2c7b1cddc93d9f1151f27b534f2f11da876d84 100644
+--- a/wallet/psbt_fixup.c
++++ b/wallet/psbt_fixup.c
+@@ -134,7 +134,7 @@ static bool fixup_sig(struct keypair *kp)
+ 	u8 der[73];
+ 
+ 	fromwire_secp256k1_ecdsa_signature(&valcursor, &vallen, &sig.s);
+-	sig.sighash_type = SIGHASH_ALL;
++	sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 
+ 	/* If that didn't parse, or there are more bytes
+ 	 * left, ignore it */
+diff --git a/wallet/wallet.c b/wallet/wallet.c
+index cfdde6426c515e4735faa7f59697a3633595c4c0..d5d31be4452d493727808c0815713b3653af918e 100644
+--- a/wallet/wallet.c
++++ b/wallet/wallet.c
+@@ -12,6 +12,7 @@
+ #include <common/onionreply.h>
+ #include <common/randbytes.h>
+ #include <common/trace.h>
++#include <common/utils.h>
+ #include <db/bindings.h>
+ #include <db/common.h>
+ #include <db/exec.h>
+@@ -1375,7 +1376,7 @@ wallet_htlc_sigs_load(const tal_t *ctx, struct wallet *w, u64 channelid,
+ 		if (option_anchors)
+ 			sig.sighash_type = SIGHASH_SINGLE|SIGHASH_ANYONECANPAY;
+ 		else
+-			sig.sighash_type = SIGHASH_ALL;
++			sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
+ 		tal_arr_expand(&htlc_sigs, sig);
+ 	}
+ 	tal_free(stmt);
+@@ -1767,7 +1768,7 @@ wallet_stmt2inflight(struct wallet *w, struct db_stmt *stmt,
+ 				 tal_hex(tmpctx, db_col_arr(tmpctx, stmt,
+ 							    "last_sig", u8)));
+ 
+-		last_sig.sighash_type = SIGHASH_ALL;
++		last_sig.sighash_type = bitcoin_sighash_type_for_chainparams(last_tx->chainparams);
+ 		inflight_set_last_tx(inflight, last_tx, last_sig);
+ 	} else
+ 		db_col_ignore(stmt, "last_sig");
+@@ -2083,7 +2084,7 @@ static struct channel *wallet_stmt2channel(struct wallet *w, struct db_stmt *stm
+ 							    "last_tx", u8)));
+ 		last_sig = tal(tmpctx, struct bitcoin_signature);
+ 		db_col_signature(stmt, "last_sig", &last_sig->s);
+-		last_sig->sighash_type = SIGHASH_ALL;
++		last_sig->sighash_type = bitcoin_sighash_type_for_chainparams(last_tx->chainparams);
+ 	} else {
+ 		db_col_ignore(stmt, "last_sig");
+ 		last_tx = NULL;
+-- 
+2.34.1
+
+
+From 5155c4b4516bca059a7389184473840ffe1eff74 Mon Sep 17 00:00:00 2001
+From: Codex <patch-author@example.invalid>
+Date: Fri, 6 Nov 2026 03:15:24 -0500
+Subject: [PATCH 4/7] Harden BTG identity, startup filtering and wallet PSBT
+ validation
+
+
+diff --git a/bitcoin/block.c b/bitcoin/block.c
+index c9aee9bd976e4ecec62ca4e5885ee90907b744c8..f98c09a0919380561ee47e4f2637ae01f1400789 100644
+--- a/bitcoin/block.c
++++ b/bitcoin/block.c
+@@ -353,6 +353,13 @@ void fromwire_chainparams(const u8 **cursor, size_t *max,
+ 		*chainparams = chainparams_for_network("btg-regtest");
+ 		return;
+ 	}
++	/* Old Bitcoin regtest messages carry the real shared genesis hash.
++	 * They must remain Bitcoin regtest even while the active chain is BTG. */
++	const struct chainparams *btc_regtest = chainparams_for_network("regtest");
++	if (btc_regtest && bitcoin_blkid_eq(&wire_id, &btc_regtest->genesis_blockhash)) {
++		*chainparams = btc_regtest;
++		return;
++	}
+ 	*chainparams = chainparams_by_chainhash(&wire_id);
+ 	if (!*chainparams) {
+ 		*cursor = NULL;
+diff --git a/bitcoin/test/run-bitcoin_block_from_hex.c b/bitcoin/test/run-bitcoin_block_from_hex.c
+index d5779b31bae66549231f6dded44231b33cea3d3a..1a8fc9b8d67f971f14c76dd8fa75627fee889efa 100644
+--- a/bitcoin/test/run-bitcoin_block_from_hex.c
++++ b/bitcoin/test/run-bitcoin_block_from_hex.c
+@@ -107,9 +107,11 @@ int main(int argc, const char *argv[])
+ 
+ 	/* BTG regtest shares the BOLT genesis with Bitcoin regtest, so its
+ 	 * internal identity must survive an explicit chainparams wire roundtrip. */
++	const struct chainparams *btg = chainparams_for_network("btg-regtest");
++	assert(btg && btg->btg_forkid == 79);
++	chainparams = btg;
+ 	const struct chainparams *btc_regtest = chainparams_for_network("regtest");
+-	chainparams = btc_regtest;
+-	assert(chainparams_by_chainhash(&btc_regtest->genesis_blockhash) == btc_regtest);
++	assert(chainparams_by_chainhash(&btc_regtest->genesis_blockhash) == btg);
+ 	u8 *old_wire = tal_arr(NULL, u8, 0);
+ 	towire_chainparams(&old_wire, btc_regtest);
+ 	assert(tal_count(old_wire) == sizeof(struct bitcoin_blkid));
+@@ -120,10 +122,10 @@ int main(int argc, const char *argv[])
+ 	const struct chainparams *old_decoded;
+ 	fromwire_chainparams(&old_cursor, &old_max, &old_decoded);
+ 	assert(old_cursor && old_max == 0 && old_decoded == btc_regtest);
++	chainparams = btc_regtest;
++	assert(chainparams_by_chainhash(&btc_regtest->genesis_blockhash) == btc_regtest);
+ 	tal_free(old_wire);
+ 
+-	const struct chainparams *btg = chainparams_for_network("btg-regtest");
+-	assert(btg && btg->btg_forkid == 79);
+ 	chainparams = btg;
+ 	assert(chainparams_by_chainhash(&btg->genesis_blockhash) == btg);
+ 	assert(streq(btg->onchain_hrp, "btgrt"));
+diff --git a/channeld/inflight.c b/channeld/inflight.c
+index 1fd0f2d71bd3c5189b044de479d283404c928ca0..080236e2c6695066713f8e3abf916fc394112f9b 100644
+--- a/channeld/inflight.c
++++ b/channeld/inflight.c
+@@ -18,7 +18,13 @@ struct inflight *fromwire_inflight(const tal_t *ctx, const u8 **cursor, size_t *
+ 	int has_tx = fromwire_u8(cursor, max);
+ 	if(has_tx) {
+ 		inflight->last_tx = fromwire_bitcoin_tx(inflight, cursor, max);
++		if (!*cursor || !inflight->last_tx || !inflight->last_tx->chainparams) {
++			fromwire_fail(cursor, max);
++			return inflight;
++		}
+ 		fromwire_bitcoin_signature(cursor, max, &inflight->last_sig);
++		if (!*cursor)
++			return inflight;
+ 		if (inflight->last_sig.sighash_type
+ 		    != bitcoin_sighash_type_for_chainparams(
+ 			    inflight->last_tx->chainparams))
+diff --git a/common/psbt_internal.c b/common/psbt_internal.c
+index 5c376dbb224d6d28b630340fd3fbfd7ae08e33f7..b3e5edc62a1561b265dba3e0218795f126ed29cd 100644
+--- a/common/psbt_internal.c
++++ b/common/psbt_internal.c
+@@ -259,10 +259,15 @@ static const char *check_p2wpkh_witness(const tal_t *ctx,
+ 			       elems[1].len);
+ 	/* Sighash byte sits after the DER signature. No interpreter. */
+ 	if (elems[0].len == 0
+-	    || elems[0].data[elems[0].len - 1] != sighash_type)
++	    || elems[0].data[elems[0].len - 1] != sighash_type) {
++		if (sighash_type == (SIGHASH_ALL|SIGHASH_FORKID))
++			return tal_fmt(ctx,
++				       "witness is non-standard: "
++				       "P2WPKH signature uses the wrong sighash type");
+ 		return tal_fmt(ctx,
+ 			       "witness is non-standard: "
+-			       "P2WPKH signature uses the wrong sighash type");
++			       "P2WPKH signature is not SIGHASH_ALL");
++	}
+ 	return NULL;
+ }
+ 
+diff --git a/hsmd/libhsmd.c b/hsmd/libhsmd.c
+index 50cbf170fefaa7ec8b1d24a244984dd14c1c98a1..6373dca644f542473d972c679e7f8cc467a6f04e 100644
+--- a/hsmd/libhsmd.c
++++ b/hsmd/libhsmd.c
+@@ -579,8 +579,15 @@ static const char *sign_btg_wallet_input(const struct chainparams *cp,
+ 	struct bitcoin_tx tx;
+ 	struct bitcoin_signature sig;
+ 	u8 *our_script, *scriptcode;
+-	size_t witness_script_len;
+-
++	size_t witness_script_len, redeem_script_len, final_scriptsig_len;
++
++	if (input->sighash != 0
++	    && input->sighash != (SIGHASH_ALL|SIGHASH_FORKID))
++		return "BTG ForkID input has an unsupported declared sighash";
++	if (input->signatures.num_items != 0)
++		return "BTG ForkID input already contains partial signatures";
++	if (input->final_witness)
++		return "BTG ForkID input is already finalized";
+ 	if (!utxo->scriptPubkey
+ 	    || !is_p2wpkh(utxo->scriptPubkey, tal_bytelen(utxo->scriptPubkey), NULL))
+ 		return "BTG ForkID wallet signing only supports native P2WPKH UTXOs";
+@@ -627,6 +634,17 @@ static const char *sign_btg_wallet_input(const struct chainparams *cp,
+ 	tal_wally_end(psbt);
+ 	if (witness_script_len != 0)
+ 		return "BTG P2WPKH input must not contain a witness script";
++	tal_wally_start();
++	wally_err = wally_psbt_get_input_redeem_script_len(psbt, in,
++						    &redeem_script_len);
++	if (wally_err == WALLY_OK)
++		wally_err = wally_psbt_get_input_final_scriptsig_len(psbt, in,
++							   &final_scriptsig_len);
++	tal_wally_end(psbt);
++	if (wally_err != WALLY_OK)
++		return "Could not inspect BTG P2WPKH redeem or final scripts";
++	if (redeem_script_len != 0 || final_scriptsig_len != 0)
++		return "BTG native P2WPKH input must not contain redeem or final scripts";
+ 
+ 	our_script = scriptpubkey_p2wpkh(tmpctx, pubkey);
+ 	if (!memeq(our_script, tal_bytelen(our_script),
+diff --git a/lightningd/bitcoind.c b/lightningd/bitcoind.c
+index eb3fda6b526a509a4f66669869466b7649292dbf..27554f8d52bb7f6750648116e42dc447e6f5acc0 100644
+--- a/lightningd/bitcoind.c
++++ b/lightningd/bitcoind.c
+@@ -7,6 +7,7 @@
+ #include <bitcoin/feerate.h>
+ #include <bitcoin/script.h>
+ #include <ccan/array_size/array_size.h>
++#include <ccan/str/hex/hex.h>
+ #include <ccan/io/io.h>
+ #include <ccan/tal/str/str.h>
+ #include <common/trace.h>
+@@ -470,7 +471,15 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
+ 		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
+ 				     "getrawblockbyheight",
+ 				     "bad 'result' field: %s", err);
+-	if (!bitcoin_blkid_from_hex(blockhash_str, strlen(blockhash_str), &blkid))
++	bool blockhash_ok;
++	if (chainparams->btg_forkid)
++		blockhash_ok = bitcoin_blkid_from_hex(blockhash_str,
++						      strlen(blockhash_str), &blkid);
++	else
++		/* Preserve the existing Bitcoin/Elements callback byte order. */
++		blockhash_ok = hex_decode(blockhash_str, strlen(blockhash_str),
++					   &blkid.shad.sha, sizeof(blkid.shad.sha));
++	if (!blockhash_ok)
+ 		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
+ 				     "getrawblockbyheight",
+ 				     "bad 'blockhash' encoding");
+diff --git a/lightningd/options.c b/lightningd/options.c
+index 2e70400b29ad5041825f0d4f590a1b9d842f15bc..20e8fb0cf800110374f2c0485404b762c5ceba06 100644
+--- a/lightningd/options.c
++++ b/lightningd/options.c
+@@ -1891,16 +1891,24 @@ void handle_early_opts(struct lightningd *ld, int argc, char *argv[])
+ 	/* These capabilities have not been qualified for BTG regtest. */
+ 	if (chainparams->btg_forkid) {
+ 		static const u32 unsupported[] = {
+-			OPTIONAL_FEATURE(OPT_ZEROCONF),
+-			OPTIONAL_FEATURE(OPT_SHUTDOWN_ANYSEGWIT),
+-			OPTIONAL_FEATURE(OPT_ANCHOR_OUTPUTS_DEPRECATED),
+-			OPTIONAL_FEATURE(OPT_ANCHORS_ZERO_FEE_HTLC_TX),
+-			OPTIONAL_FEATURE(OPT_SPLICE),
+-			OPTIONAL_FEATURE(OPT_DUAL_FUND),
++			OPT_ZEROCONF,
++			OPT_SHUTDOWN_ANYSEGWIT,
++			OPT_ANCHOR_OUTPUTS_DEPRECATED,
++			OPT_ANCHORS_ZERO_FEE_HTLC_TX,
++			OPT_SPLICE,
++			OPT_DUAL_FUND,
+ 		};
+-		for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++)
+-			feature_set_sub(ld->our_features,
+-					feature_set_for_feature(tmpctx, unsupported[i]));
++		for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++) {
++			for (size_t p = 0; p < NUM_FEATURE_PLACE; p++) {
++				/* Remove both required and optional bit forms
++				 * directly. Deprecated feature IDs may not have
++				 * a feature-table entry. */
++				featurebits_unset(&ld->our_features->bits[p],
++						  COMPULSORY_FEATURE(unsupported[i]));
++				featurebits_unset(&ld->our_features->bits[p],
++						  OPTIONAL_FEATURE(unsupported[i]));
++			}
++		}
+ 	}
+ 
+ 	/* No anchors if we're elements */
+-- 
+2.34.1
+
+
+From d0892609b54778c18613f56c171331b991b2fb23 Mon Sep 17 00:00:00 2001
+From: Codex <patch-author@example.invalid>
+Date: Fri, 6 Nov 2026 03:22:21 -0500
+Subject: [PATCH 5/7] Allow supported BTG plugin features and refuse pre-signed
+ wallet inputs
+
+
+diff --git a/lightningd/plugin.c b/lightningd/plugin.c
+index 38a2a8792b12d814f7062f8a8fb6fd1fa5cd8299..556c740434cca5b1e8d94bb9282c1089af68430a 100644
+--- a/lightningd/plugin.c
++++ b/lightningd/plugin.c
+@@ -1749,9 +1749,24 @@ static const char *plugin_parse_getmanifest_response(const char *buffer,
+ 				    buffer + featurestok->start);
+ 		}
+ 
+-		if (chainparams->btg_forkid && have_featurebits)
+-			return tal_fmt(plugin,
+-				    "custom featurebits are disabled for btg-regtest");
++		if (chainparams->btg_forkid && have_featurebits) {
++			static const u32 unsupported[] = {
++				OPT_ZEROCONF,
++				OPT_SHUTDOWN_ANYSEGWIT,
++				OPT_ANCHOR_OUTPUTS_DEPRECATED,
++				OPT_ANCHORS_ZERO_FEE_HTLC_TX,
++				OPT_SPLICE,
++				OPT_DUAL_FUND,
++			};
++			for (size_t p = 0; p < NUM_FEATURE_PLACE; p++) {
++				for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++) {
++					if (feature_offered(fset->bits[p], unsupported[i]))
++						return tal_fmt(plugin,
++							       "feature bit %u is disabled for btg-regtest",
++							       unsupported[i]);
++				}
++			}
++		}
+ 
+ 		if (!feature_set_or(ld->our_features, fset)) {
+ 			return tal_fmt(plugin,
+diff --git a/wallet/walletrpc.c b/wallet/walletrpc.c
+index 92db3f081427db8e9747ee0be3a54360a8e4a43a..d0589074deda7b7dc894fa2b18809eecaeef1cbc 100644
+--- a/wallet/walletrpc.c
++++ b/wallet/walletrpc.c
+@@ -802,6 +802,21 @@ static bool psbt_input_signed(const struct wally_psbt *psbt, size_t in)
+ 		&& taproot_sig_len != 0;
+ }
+ 
++/* The generic signed check above covers partial sigs and final witnesses.
++ * A native P2WPKH input must also reject a preloaded final scriptSig. */
++static bool psbt_input_has_final_scriptsig(const struct wally_psbt *psbt,
++					   size_t in)
++{
++	size_t final_scriptsig_len;
++	int err;
++
++	tal_wally_start();
++	err = wally_psbt_get_input_final_scriptsig_len(psbt, in,
++						       &final_scriptsig_len);
++	tal_wally_end(psbt);
++	return err != WALLY_OK || final_scriptsig_len != 0;
++}
++
+ static struct command_result *param_input_numbers(struct command *cmd,
+ 						  const char *name,
+ 						  const char *buffer,
+@@ -877,6 +892,21 @@ static struct command_result *json_signpsbt(struct command *cmd,
+ 				    " added inputs to this PSBT? If not, then"
+ 				    " there is no need to sign it.");
+ 
++	/* The BTG HSM refuses to sign inputs that already carry signatures.
++	 * Reject them here too, so combine_psbt cannot report the caller's
++	 * preloaded signature as a successful HSM result. */
++	if (chainparams && streq(chainparams->network_name, "btg-regtest")) {
++		for (size_t i = 0; i < psbt->num_inputs; i++) {
++			if (!input_spends_utxo(&psbt->inputs[i], utxos))
++				continue;
++			if (psbt_input_signed(psbt, i)
++			    || psbt_input_has_final_scriptsig(psbt, i))
++				return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
++						    "BTG signpsbt cannot sign already-signed wallet input %zu",
++						    i);
++		}
++	}
++
+ 	/* libwally can't compute a sighash without outputs. */
+ 	if (psbt->num_outputs == 0)
+ 		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+-- 
+2.34.1
+
+
+From d2013ae5da0727f70d350689b0487ac8eae5403c Mon Sep 17 00:00:00 2001
+From: Codex <patch-author@example.invalid>
+Date: Fri, 6 Nov 2026 03:28:21 -0500
+Subject: [PATCH 6/7] Propagate the selected chain into HSM signing clients
+
+
+diff --git a/hsmd/hsmd.c b/hsmd/hsmd.c
+index 42cacfe5d1960a8d2d1d4b40ed5c45d84cd37380..41d41503e276e77bc141f65452496fd8928d1dd0 100644
+--- a/hsmd/hsmd.c
++++ b/hsmd/hsmd.c
+@@ -261,6 +261,7 @@ static struct client *new_client(const tal_t *ctx,
+ 		c->hsmd_client =
+ 		    hsmd_client_new_peer(c, c->capabilities, dbid, id, c);
+ 	}
++	c->hsmd_client->chainparams = c->chainparams;
+ 
+ 	return c;
+ }
+@@ -568,6 +569,7 @@ static struct io_plan *init_hsm(struct io_conn *conn,
+ 	/* Once we have read the init message we know which params the master
+ 	 * will use */
+ 	c->chainparams = chainparams;
++	c->hsmd_client->chainparams = chainparams;
+ 	maybe_create_new_hsm(hsm_passphrase);
+ 	load_hsm(hsm_passphrase);
+ 
+-- 
+2.34.1
+
+
+From c735eb43463de53ce7464a96c505e5183aef5066 Mon Sep 17 00:00:00 2001
+From: BTG CLN Qualification <patch-author@example.invalid>
+Date: Fri, 6 Nov 2026 03:37:11 -0500
+Subject: [PATCH 7/7] Stop BTG backend polling and broadcast below the fork
+
+
+diff --git a/plugins/bcli.c b/plugins/bcli.c
+index 39c69a93b35228faaeada74b7bb8385b281fe81a..3c2fb977598a0c319b0cc4d9795b403f836bcad2 100644
+--- a/plugins/bcli.c
++++ b/plugins/bcli.c
+@@ -308,6 +308,42 @@ getrawblockbyheight_notfound(struct command *cmd)
+ 	return command_finished(cmd, response);
+ }
+ 
++/* Fail closed if a qualified BTG backend has rolled below its fork boundary.
++ * Called on block polling and transaction broadcast, which continue after the
++ * initial backend qualification has completed.
++ */
++static struct command_result *require_btg_postfork_tip(struct command *cmd)
++{
++	struct bcli_result *res;
++	const jsmntok_t *toks;
++	u32 blocks;
++	const char *err;
++
++	if (!chainparams->btg_forkid)
++		return NULL;
++
++	res = run_bitcoin_cli(cmd, cmd->plugin, "getblockchaininfo", NULL);
++	if (res->exitstatus != 0)
++		return command_err(cmd, res, "unable to verify BTG backend tip");
++
++	toks = json_parse_simple(res->output, res->output, res->output_len);
++	if (!toks)
++		return command_err(cmd, res, "bad JSON from BTG backend tip check");
++
++	err = json_scan(tmpctx, res->output, toks, "{blocks:%}",
++			JSON_SCAN(json_to_number, &blocks));
++	if (err)
++		return command_err(cmd, res,
++				    tal_fmt(tmpctx,
++					    "bad BTG backend tip response: %s", err));
++
++	if (blocks < 2001)
++		return command_err(cmd, res,
++				    "BTG backend tip is below the qualified post-fork boundary");
++
++	return NULL;
++}
++
+ /* Get peers that support NODE_NETWORK (full nodes).
+  * Returns array of peer ids, or empty array if none found. */
+ static int *get_fullnode_peers(const tal_t *ctx, struct command *cmd)
+@@ -367,6 +403,10 @@ static struct command_result *getrawblockbyheight(struct command *cmd,
+ 	           NULL))
+ 		return command_param_failed();
+ 
++	struct command_result *tip_err = require_btg_postfork_tip(cmd);
++	if (tip_err)
++		return tip_err;
++
+ 	res = run_bitcoin_cli(cmd, cmd->plugin, "getblockhash",
+ 			      tal_fmt(tmpctx, "%u", *height), NULL);
+ 
+@@ -667,6 +707,10 @@ static struct command_result *sendrawtransaction(struct command *cmd,
+ 	           NULL))
+ 		return command_param_failed();
+ 
++	struct command_result *tip_err = require_btg_postfork_tip(cmd);
++	if (tip_err)
++		return tip_err;
++
+ 	if (*allowhighfees) {
+ 			highfeesarg = "0";
+ 	} else
+-- 
+2.34.1
+

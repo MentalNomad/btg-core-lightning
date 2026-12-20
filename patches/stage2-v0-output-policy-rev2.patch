@@ -1,0 +1,315 @@
+From 711d38c8b0744677197d50c7ac58e17d56926df4 Mon Sep 17 00:00:00 2001
+From: Codex <patch-author@example.invalid>
+Date: Fri, 6 Nov 2026 02:45:39 -0500
+Subject: [PATCH] Use SegWit v0 outputs on BTG regtest
+
+---
+ bitcoin/tx.c                    |  4 +++-
+ common/json_param.c             |  2 +-
+ lightningd/channel.c            |  2 +-
+ lightningd/closing_control.c    |  7 ++++---
+ lightningd/invoice.c            | 10 ++++++----
+ lightningd/onchain_control.c    |  2 +-
+ lightningd/opening_control.c    |  3 +--
+ plugins/spender/multiwithdraw.c |  6 ++++--
+ wallet/reservation.c            | 20 ++++++++++----------
+ wallet/wallet.c                 |  3 +++
+ wallet/walletrpc.c              | 31 +++++++++++++++++--------------
+ 11 files changed, 51 insertions(+), 39 deletions(-)
+
+diff --git a/bitcoin/tx.c b/bitcoin/tx.c
+index dabd52556..6c7de3e5e 100644
+--- a/bitcoin/tx.c
++++ b/bitcoin/tx.c
+@@ -961,7 +961,9 @@ size_t bitcoin_tx_2of2_input_witness_weight(void)
+ 
+ size_t change_weight(void)
+ {
+-	return bitcoin_tx_output_weight(chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
++	return bitcoin_tx_output_weight(chainparams->is_elements || chainparams->btg_forkid
++					? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN
++					: BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
+ }
+ 
+ struct amount_sat change_fee(u32 feerate_perkw,	size_t total_weight)
+diff --git a/common/json_param.c b/common/json_param.c
+index 18bd284c0..4a6c3b557 100644
+--- a/common/json_param.c
++++ b/common/json_param.c
+@@ -868,7 +868,7 @@ json_to_address_scriptpubkey(const tal_t *ctx,
+ 			witness_ok = (witness_program_len == 20 ||
+ 				       witness_program_len == 32);
+ 		} else
+-			witness_ok = true;
++			witness_ok = !chainparams->btg_forkid;
+ 
+ 		if (!witness_ok)
+ 			return ADDRESS_PARSE_UNRECOGNIZED;
+diff --git a/lightningd/channel.c b/lightningd/channel.c
+index 0ffafcd67..9144ca181 100644
+--- a/lightningd/channel.c
++++ b/lightningd/channel.c
+@@ -665,7 +665,7 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
+ 	if (local_shutdown_scriptpubkey) {
+ 		channel->shutdown_scriptpubkey[LOCAL]
+ 			= tal_steal(channel, local_shutdown_scriptpubkey);
+-	} else if (anysegwit) {
++	} else if (anysegwit && !chainparams->btg_forkid) {
+ 		channel->shutdown_scriptpubkey[LOCAL]
+ 			= p2tr_for_keyidx(channel, channel->peer->ld,
+ 						channel->final_key_idx);
+diff --git a/lightningd/closing_control.c b/lightningd/closing_control.c
+index c5aeed4ee..da5a8c830 100644
+--- a/lightningd/closing_control.c
++++ b/lightningd/closing_control.c
+@@ -880,9 +880,10 @@ static struct command_result *json_close(struct command *cmd,
+ 	}
+ 
+ 	/* Don't send a scriptpubkey peer won't accept */
+-	anysegwit = !chainparams->is_elements && feature_negotiated(cmd->ld->our_features,
+-				       channel->peer->their_features,
+-				       OPT_SHUTDOWN_ANYSEGWIT);
++	anysegwit = !chainparams->is_elements && !chainparams->btg_forkid
++		&& feature_negotiated(cmd->ld->our_features,
++				      channel->peer->their_features,
++				      OPT_SHUTDOWN_ANYSEGWIT);
+ 
+ 	/* In theory, this could happen if the peer had anysegwit when channel was
+ 	 * established, and doesn't now.  Doesn't happen, and if it did we could
+diff --git a/lightningd/invoice.c b/lightningd/invoice.c
+index 15691fe7e..8a67281a0 100644
+--- a/lightningd/invoice.c
++++ b/lightningd/invoice.c
+@@ -1202,15 +1202,17 @@ static struct command_result *json_invoice(struct command *cmd,
+ 		}
+ 	} else if (cmd->ld->unified_invoices) {
+ 		struct pubkey pubkey;
+-		const u8 *p2tr;
++		const enum addrtype type = chainparams->btg_forkid ? ADDR_BECH32 : ADDR_P2TR;
+ 
+ 		fallback_scripts = tal_arr(cmd, const u8 *, 1);
+ 
+-		if (!newaddr_inner(cmd, &pubkey, ADDR_P2TR))
++		if (!newaddr_inner(cmd, &pubkey, type))
+ 			return command_fail(cmd, LIGHTNINGD, "Keys exhausted ");
+ 
+-		p2tr = scriptpubkey_p2tr(fallback_scripts, &pubkey);
+-		fallback_scripts[0] = p2tr;
++		if (type == ADDR_BECH32)
++			fallback_scripts[0] = scriptpubkey_p2wpkh(fallback_scripts, &pubkey);
++		else
++			fallback_scripts[0] = scriptpubkey_p2tr(fallback_scripts, &pubkey);
+ 	}
+ 
+ 	if (preimage)
+diff --git a/lightningd/onchain_control.c b/lightningd/onchain_control.c
+index a7e0a0ff7..1172d5d6a 100644
+--- a/lightningd/onchain_control.c
++++ b/lightningd/onchain_control.c
+@@ -1025,7 +1025,7 @@ static struct bitcoin_tx *onchaind_tx_unsigned(const tal_t *ctx,
+ 	bitcoin_tx_add_input(tx, &info->out, info->to_self_delay,
+ 			     NULL, info->out_sats, NULL, info->wscript);
+ 
+-	if (chainparams->is_elements) {
++	if (chainparams->is_elements || chainparams->btg_forkid) {
+ 		bitcoin_tx_add_output(
+ 			tx, scriptpubkey_p2wpkh(tmpctx, &final_key), NULL, info->out_sats);
+ 		keypath_ok = psbt_add_keypath_to_last_output(tx, channel->final_key_idx, &final_wallet_ext_key, false /* is_taproot */);
+diff --git a/lightningd/opening_control.c b/lightningd/opening_control.c
+index d28654c8c..75c07ba89 100644
+--- a/lightningd/opening_control.c
++++ b/lightningd/opening_control.c
+@@ -116,8 +116,7 @@ wallet_commit_channel(struct lightningd *ld,
+ 	 */
+ 	assert(!(uc->got_offer && uc->fc));
+ 
+-	/* FIXME: P2TR for elements! */
+-	if (chainparams->is_elements)
++	if (chainparams->is_elements || chainparams->btg_forkid)
+ 		addrtype = ADDR_BECH32;
+ 	else if (feature_negotiated(ld->our_features,
+ 				    uc->peer->their_features,
+diff --git a/plugins/spender/multiwithdraw.c b/plugins/spender/multiwithdraw.c
+index c647bf7c9..d10c333bf 100644
+--- a/plugins/spender/multiwithdraw.c
++++ b/plugins/spender/multiwithdraw.c
+@@ -509,7 +509,8 @@ mw_get_change_addr(struct multiwithdraw_command *mw)
+ 	req = jsonrpc_request_start(mw->cmd,
+ 				    "newaddr",
+ 				    &mw_after_newaddr, &mw_forward_error, mw);
+-	json_add_string(req->js, "addresstype", chainparams->is_elements ? "bech32" : "p2tr");
++	json_add_string(req->js, "addresstype",
++			chainparams->is_elements || chainparams->btg_forkid ? "bech32" : "p2tr");
+ 	return send_outreq(req);
+ }
+ 
+@@ -523,7 +524,8 @@ mw_after_newaddr(struct command *cmd,
+ 	const jsmntok_t *bech32tok;
+ 	const u8 *script;
+ 
+-	bech32tok = json_get_member(buf, result, chainparams->is_elements ? "bech32" : "p2tr");
++	bech32tok = json_get_member(buf, result,
++				    chainparams->is_elements || chainparams->btg_forkid ? "bech32" : "p2tr");
+ 	if (!bech32tok
+ 	 || json_to_address_scriptpubkey(mw, chainparams, buf, bech32tok,
+ 					 &script) != ADDRESS_PARSE_SUCCESS)
+diff --git a/wallet/reservation.c b/wallet/reservation.c
+index a340cd880..5fbf7928c 100644
+--- a/wallet/reservation.c
++++ b/wallet/reservation.c
+@@ -363,8 +363,7 @@ static struct command_result *finish_psbt(struct command *cmd,
+ 		u8 *b32script;
+ 		enum addrtype type;
+ 
+-		/* FIXME: P2TR for elements! */
+-		if (chainparams->is_elements)
++		if (chainparams->is_elements || chainparams->btg_forkid)
+ 			type = ADDR_BECH32;
+ 		else
+ 			type = ADDR_P2TR;
+@@ -376,7 +375,7 @@ static struct command_result *finish_psbt(struct command *cmd,
+ 					    "Failed to generate change address."
+ 					    " Keys exhausted.");
+ 
+-		if (chainparams->is_elements) {
++		if (type == ADDR_BECH32) {
+ 			b32script = p2wpkh_for_keyidx(tmpctx, cmd->ld, keyidx);
+ 		} else {
+ 			b32script = p2tr_for_keyidx(tmpctx, cmd->ld, keyidx);
+@@ -390,8 +389,7 @@ static struct command_result *finish_psbt(struct command *cmd,
+ 		change_outnum = psbt->num_outputs;
+ 		psbt_append_output(psbt, b32script, change);
+ 		/* Add additional weight of output */
+-		weight += bitcoin_tx_output_weight(
+-				chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
++		weight += bitcoin_tx_output_weight(tal_bytelen(b32script));
+ 	} else {
+ 		change_outnum = -1;
+ 	}
+@@ -701,8 +699,7 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
+ 	if (!b32script) {
+ 		enum addrtype type;
+ 
+-		/* FIXME: P2TR for elements! */
+-		if (chainparams->is_elements)
++		if (chainparams->is_elements || chainparams->btg_forkid)
+ 			type = ADDR_BECH32;
+ 		else
+ 			type = ADDR_P2TR;
+@@ -713,7 +710,7 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
+ 					    "Failed to generate change address."
+ 					    " Keys exhausted.");
+ 
+-		if (chainparams->is_elements) {
++		if (type == ADDR_BECH32) {
+ 			b32script = p2wpkh_for_keyidx(tmpctx, cmd->ld, keyidx);
+ 		} else {
+ 			b32script = p2tr_for_keyidx(tmpctx, cmd->ld, keyidx);
+@@ -735,8 +732,11 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
+ 	}
+ 
+ 	/* Add additional weight of output */
+-	weight = bitcoin_tx_output_weight(
+-			chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
++	if (chainparams->btg_forkid)
++		weight = bitcoin_tx_output_weight(tal_bytelen(b32script));
++	else
++		weight = bitcoin_tx_output_weight(chainparams->is_elements
++			? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
+ 
+ 	response = json_stream_success(cmd);
+ 	json_add_psbt(response, "psbt", psbt);
+diff --git a/wallet/wallet.c b/wallet/wallet.c
+index e9a842c57..cfdde6426 100644
+--- a/wallet/wallet.c
++++ b/wallet/wallet.c
+@@ -129,6 +129,9 @@ static void our_addresses_add_for_index(struct wallet *w, u32 i)
+ 		addrtype = ADDR_ALL;
+ 	}
+ 
++	if (chainparams->btg_forkid)
++		addrtype &= ADDR_BECH32;
++
+ 	/* Generate scripts based on address type */
+ 	if (addrtype == ADDR_P2SH_SEGWIT) {
+ 		/* This doesn't happen */
+diff --git a/wallet/walletrpc.c b/wallet/walletrpc.c
+index e76fb06e4..92db3f081 100644
+--- a/wallet/walletrpc.c
++++ b/wallet/walletrpc.c
+@@ -92,6 +92,10 @@ static struct command_result *param_newaddr(struct command *cmd,
+ 					    const jsmntok_t *tok,
+ 					    enum addrtype **addrtype)
+ {
++	if (chainparams->btg_forkid && !json_tok_streq(buffer, tok, "bech32"))
++		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
++				    "btg-regtest only supports bech32 wallet addresses");
++
+ 	*addrtype = tal(cmd, enum addrtype);
+ 	if (json_tok_streq(buffer, tok, "bech32"))
+ 		**addrtype = ADDR_BECH32;
+@@ -144,7 +148,9 @@ static struct command_result *json_newaddr(struct command *cmd,
+ 
+ 	if (!addrtype) {
+ 		addrtype = tal(cmd, enum addrtype);
+-		if (command_deprecated_in_ok(cmd, "addresstype.defaultbech32",
++		if (chainparams->btg_forkid)
++			*addrtype = ADDR_BECH32;
++		else if (command_deprecated_in_ok(cmd, "addresstype.defaultbech32",
+ 					     "v25.12", "v26.12"))
+ 			*addrtype = ADDR_ALL;
+ 		else
+@@ -159,8 +165,9 @@ static struct command_result *json_newaddr(struct command *cmd,
+ 
+ 	/* Generate addresses based on requested type */
+ 	bech32 = encode_pubkey_to_addr(cmd, &pubkey, ADDR_BECH32, NULL);
+-	p2tr = encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL);
+-	if (!bech32 || !p2tr) {
++	p2tr = (*addrtype & ADDR_P2TR)
++		? encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL) : NULL;
++	if (!bech32 || ((*addrtype & ADDR_P2TR) && !p2tr)) {
+ 		return command_fail(cmd, LIGHTNINGD,
+ 				    "p2wpkh address encoding failure.");
+ 	}
+@@ -247,7 +254,7 @@ static struct command_result *json_listaddresses(struct command *cmd,
+ 				abort();
+ 			}
+ 		}
+-		if (listaddrtypes[i].addrtype == ADDR_P2TR || listaddrtypes[i].addrtype == ADDR_ALL) {
++		if (!chainparams->btg_forkid && (listaddrtypes[i].addrtype & ADDR_P2TR)) {
+ 			out_p2tr = encode_pubkey_to_addr(cmd,
+ 								&pubkey,
+ 								ADDR_P2TR,
+@@ -325,15 +332,6 @@ static struct command_result *json_listaddrs(struct command *cmd,
+ 			abort();
+ 		}
+ 
+-		// p2tr
+-		char *out_p2tr = encode_pubkey_to_addr(cmd,
+-						       &pubkey,
+-						       ADDR_P2TR,
+-						       /* out_redeemscript */ NULL);
+-		if (!out_p2tr) {
+-			abort();
+-		}
+-
+ 		// outputs
+ 		json_object_start(response, NULL);
+ 		json_add_u64(response, "keyidx", keyidx);
+@@ -341,7 +339,12 @@ static struct command_result *json_listaddrs(struct command *cmd,
+ 		json_add_string(response, "bech32", out_p2wpkh);
+ 		json_add_hex_talarr(response, "bech32_redeemscript",
+ 				    redeemscript_p2wpkh);
+-		json_add_string(response, "p2tr", out_p2tr);
++		if (!chainparams->btg_forkid) {
++			char *out_p2tr = encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL);
++			if (!out_p2tr)
++				abort();
++			json_add_string(response, "p2tr", out_p2tr);
++		}
+ 		json_object_end(response);
+ 	}
+ 	json_array_end(response);
+-- 
+2.34.1
+

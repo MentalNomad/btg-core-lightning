@@ -1,0 +1,6 @@
+/source/
+/run/
+/artifacts/
+/build/
+/tools/local/
+__pycache__/

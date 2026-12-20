@@ -1,0 +1,9 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.hex text eol=lf
+*.md text eol=lf
+*.sha256 text eol=lf
+*.patch text eol=lf -whitespace
+*.mbox text eol=lf -whitespace
+evidence/cln-recovery/stage3-17/*.log -whitespace
