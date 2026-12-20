@@ -880,9 +880,10 @@ static struct command_result *json_close(struct command *cmd,
 	}
 
 	/* Don't send a scriptpubkey peer won't accept */
-	anysegwit = !chainparams->is_elements && feature_negotiated(cmd->ld->our_features,
-				       channel->peer->their_features,
-				       OPT_SHUTDOWN_ANYSEGWIT);
+	anysegwit = !chainparams->is_elements && !chainparams->btg_forkid
+		&& feature_negotiated(cmd->ld->our_features,
+				      channel->peer->their_features,
+				      OPT_SHUTDOWN_ANYSEGWIT);
 
 	/* In theory, this could happen if the peer had anysegwit when channel was
 	 * established, and doesn't now.  Doesn't happen, and if it did we could

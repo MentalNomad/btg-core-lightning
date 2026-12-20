@@ -24,6 +24,7 @@
 #include <wally_bip32.h>
 #include <wally_bip39.h>
 #include <wally_psbt.h>
+#include <wally_psbt_members.h>
 
 /* The negotiated protocol version ends up in here. */
 u64 hsmd_mutual_version;
@@ -550,9 +551,120 @@ static void hsm_key_for_utxo(struct privkey *privkey, struct pubkey *pubkey,
 	}
 }
 
+/* Confirm that the PSBT prevout is the exact UTXO known to the HSM. */
+static bool btg_psbt_prevout_matches(const struct wally_tx_output *output,
+				     const struct hsm_utxo *utxo)
+{
+	return output && output->script
+		&& output->satoshi == utxo->amount.satoshis
+		&& tal_bytelen(utxo->scriptPubkey) == output->script_len
+		&& memeq(output->script, output->script_len,
+			utxo->scriptPubkey, tal_bytelen(utxo->scriptPubkey));
+}
+
+/* BTG's ForkID path supports only HSM-owned native P2WPKH wallet UTXOs.
+ * Keep Wally's PSBT encoding/finalization, but do not route 0x41 through its
+ * Bitcoin sighash implementation (where bit 0x40 means ANYPREVOUT). */
+static const char *sign_btg_wallet_input(const struct chainparams *cp,
+					 struct wally_psbt *psbt, size_t in,
+					 const struct hsm_utxo *utxo,
+					 const struct privkey *privkey,
+					 const struct pubkey *pubkey)
+{
+	const struct wally_psbt_input *input = &psbt->inputs[in];
+	const struct wally_tx_output *prevout = NULL;
+	struct wally_tx *wtx;
+	u8 prevtxid[WALLY_TXHASH_LEN];
+	int wally_err;
+	struct bitcoin_tx tx;
+	struct bitcoin_signature sig;
+	u8 *our_script, *scriptcode;
+	size_t witness_script_len, redeem_script_len, final_scriptsig_len;
+
+	if (input->sighash != 0
+	    && input->sighash != (SIGHASH_ALL|SIGHASH_FORKID))
+		return "BTG ForkID input has an unsupported declared sighash";
+	if (input->signatures.num_items != 0)
+		return "BTG ForkID input already contains partial signatures";
+	if (input->final_witness)
+		return "BTG ForkID input is already finalized";
+	if (!utxo->scriptPubkey
+	    || !is_p2wpkh(utxo->scriptPubkey, tal_bytelen(utxo->scriptPubkey), NULL))
+		return "BTG ForkID wallet signing only supports native P2WPKH UTXOs";
+	/* PSBTv2 stores the unsigned transaction in per-input/output fields,
+	 * so ask Wally to assemble it instead of requiring psbt->tx (which is
+	 * normally NULL for CLN's internal v2 PSBTs). */
+	tal_wally_start();
+	wally_err = wally_psbt_extract(psbt, WALLY_PSBT_EXTRACT_NON_FINAL, &wtx);
+	if (wally_err != WALLY_OK) {
+		tal_wally_end(psbt);
+		return "Could not extract unsigned transaction from PSBT";
+	}
+	tal_wally_end_onto(tmpctx, wtx, struct wally_tx);
+	if (in >= wtx->num_inputs
+	    || input->index != wtx->inputs[in].index
+	    || memcmp(input->txhash, wtx->inputs[in].txhash,
+		      sizeof(input->txhash)) != 0)
+		return "PSBT input and global transaction outpoints differ";
+	if (input->witness_utxo)
+		prevout = input->witness_utxo;
+	if (input->utxo) {
+		if (input->index >= input->utxo->num_outputs)
+			return "PSBT non-witness UTXO output index is invalid";
+		tal_wally_start();
+		wally_err = wally_tx_get_txid(input->utxo, prevtxid, sizeof(prevtxid));
+		tal_wally_end(psbt);
+		if (wally_err != WALLY_OK
+		    || memcmp(prevtxid, input->txhash, sizeof(prevtxid)) != 0)
+			return "PSBT non-witness UTXO txid does not match input outpoint";
+		if (!btg_psbt_prevout_matches(&input->utxo->outputs[input->index], utxo))
+			return "PSBT non-witness UTXO does not match HSM UTXO";
+		if (prevout && !btg_psbt_prevout_matches(prevout, utxo))
+			return "PSBT witness UTXO does not match HSM UTXO";
+		prevout = &input->utxo->outputs[input->index];
+	}
+	if (!prevout || !btg_psbt_prevout_matches(prevout, utxo))
+		return "PSBT UTXO does not match HSM UTXO";
+	tal_wally_start();
+	if (wally_psbt_get_input_witness_script_len(psbt, in,
+						     &witness_script_len) != WALLY_OK) {
+		tal_wally_end(psbt);
+		return "Could not inspect PSBT witness script";
+	}
+	tal_wally_end(psbt);
+	if (witness_script_len != 0)
+		return "BTG P2WPKH input must not contain a witness script";
+	tal_wally_start();
+	wally_err = wally_psbt_get_input_redeem_script_len(psbt, in,
+						    &redeem_script_len);
+	if (wally_err == WALLY_OK)
+		wally_err = wally_psbt_get_input_final_scriptsig_len(psbt, in,
+							   &final_scriptsig_len);
+	tal_wally_end(psbt);
+	if (wally_err != WALLY_OK)
+		return "Could not inspect BTG P2WPKH redeem or final scripts";
+	if (redeem_script_len != 0 || final_scriptsig_len != 0)
+		return "BTG native P2WPKH input must not contain redeem or final scripts";
+
+	our_script = scriptpubkey_p2wpkh(tmpctx, pubkey);
+	if (!memeq(our_script, tal_bytelen(our_script),
+		  utxo->scriptPubkey, tal_bytelen(utxo->scriptPubkey)))
+		return "HSM key does not match the BTG wallet UTXO script";
+	scriptcode = p2wpkh_scriptcode(tmpctx, pubkey);
+	tx.wtx = wtx;
+	tx.psbt = psbt;
+	tx.chainparams = cp;
+	sign_tx_input(&tx, in, NULL, scriptcode, privkey, pubkey,
+		      SIGHASH_ALL|SIGHASH_FORKID, &sig);
+	if (!psbt_input_set_signature(psbt, in, pubkey, &sig))
+		return "Could not add BTG ForkID signature to PSBT";
+	return NULL;
+}
+
 /* Find our inputs by the pubkey associated with the inputs, and
- * add a partial sig for each.  Returns NULL, or why libwally refused. */
-static const char *sign_our_inputs(struct hsm_utxo **utxos,
+ * add a partial sig for each.  Returns NULL, or why signing failed. */
+static const char *sign_our_inputs(const struct chainparams *cp,
+				   struct hsm_utxo **utxos,
 				   struct wally_psbt *psbt)
 {
 	bool is_cache_enabled = false;
@@ -593,27 +705,38 @@ static const char *sign_our_inputs(struct hsm_utxo **utxos,
 							scriptpubkey_p2wsh(psbt, wscript),
 							utxo->amount);
 			}
-			tal_wally_start();
-			if (!is_cache_enabled) {
-				/* Enable caching signature sub-hashes */
-				wally_psbt_signing_cache_enable(psbt, 0);
-				is_cache_enabled = true;
-			}
-
 			/* We watch for pre-taproot variable-length sigs */
 			needed_sig = (psbt->inputs[j].signatures.num_items == 0);
 
-			if (wally_psbt_sign(psbt, privkey.secret.data,
-					    sizeof(privkey.secret.data),
-					    EC_FLAG_GRIND_R) != WALLY_OK) {
+			if (cp && streq(cp->network_name, "btg-regtest")) {
+				if (cp->btg_forkid != 79)
+					return "Unsupported BTG ForkID parameters";
+				const char *err = sign_btg_wallet_input(cp, psbt, j, utxo,
+									 &privkey, &pubkey);
+				if (err) {
+					psbt_set_version(psbt, 0);
+					return err;
+				}
+			} else {
+				tal_wally_start();
+				if (!is_cache_enabled) {
+					/* Enable caching signature sub-hashes */
+					wally_psbt_signing_cache_enable(psbt, 0);
+					is_cache_enabled = true;
+				}
+				if (wally_psbt_sign(psbt, privkey.secret.data,
+						    sizeof(privkey.secret.data),
+						    EC_FLAG_GRIND_R) != WALLY_OK) {
+					tal_wally_end(psbt);
+					/* Converting to v0 for log consumption */
+					psbt_set_version(psbt, 0);
+					return tal_fmt(tmpctx,
+						       "Received wally_err attempting to "
+						       "sign input %zu with key %s. PSBT: %s",
+						       j, fmt_pubkey(tmpctx, &pubkey),
+						       fmt_wally_psbt(tmpctx, psbt));
+				}
 				tal_wally_end(psbt);
-				/* Converting to v0 for log consumption */
-				psbt_set_version(psbt, 0);
-				return tal_fmt(tmpctx,
-					       "Received wally_err attempting to "
-					       "sign input %zu with key %s. PSBT: %s",
-					       j, fmt_pubkey(tmpctx, &pubkey),
-					       fmt_wally_psbt(tmpctx, psbt));
 			}
 			if (dev_warn_on_overgrind
 			    && needed_sig
@@ -623,7 +746,6 @@ static const char *sign_our_inputs(struct hsm_utxo **utxos,
 						"overgrind: short signature length %zu",
 						psbt->inputs[j].signatures.items[0].value_len);
 			}
-			tal_wally_end(psbt);
 		}
 	}
 	return NULL;
@@ -1408,7 +1530,7 @@ static u8 *handle_sign_withdrawal_tx(struct hsmd_client *c, const u8 *msg_in)
 
 	/* From signpsbt, so not our bug: return it unsigned rather than die. */
 	unsigned_psbt = clone_psbt(tmpctx, psbt);
-	err = sign_our_inputs(utxos, psbt);
+	err = sign_our_inputs(c->chainparams, utxos, psbt);
 	if (err) {
 		hsmd_status_fmt(LOG_UNUSUAL, NULL, "Not signing PSBT: %s", err);
 		psbt = unsigned_psbt;
@@ -1446,7 +1568,7 @@ static u8 *handle_sign_mutual_close_tx(struct hsmd_client *c, const u8 *msg_in)
 	sign_tx_input(tx, 0, NULL, funding_wscript,
 		      &secrets.funding_privkey,
 		      &local_funding_pubkey,
-		      SIGHASH_ALL, &sig);
+		      bitcoin_sighash_type_for_chainparams(tx->chainparams), &sig);
 	check_overgrind(&sig);
 
 	return towire_hsmd_sign_tx_reply(NULL, &sig);
@@ -1481,7 +1603,7 @@ static u8 *handle_sign_splice_tx(struct hsmd_client *c, const u8 *msg_in)
 	sign_tx_input(tx, input_index, NULL, funding_wscript,
 		      &secrets.funding_privkey,
 		      &local_funding_pubkey,
-		      SIGHASH_ALL, &sig);
+		      bitcoin_sighash_type_for_chainparams(tx->chainparams), &sig);
 	check_overgrind(&sig);
 
 	return towire_hsmd_sign_tx_reply(NULL, &sig);
@@ -1551,6 +1673,11 @@ static u8 *do_sign_local_htlc_tx(struct hsmd_client *c,
 
 	/* FIXME: Check that output script is correct! */
 
+	if (tx->chainparams && streq(tx->chainparams->network_name, "btg-regtest")
+	    && tx->chainparams->btg_forkid == 79 && option_anchor_outputs)
+		return hsmd_status_bad_request(c, msg_in,
+					       "Anchor sighash mode is unsupported on BTG");
+
 	/* BOLT #5:
 	 * Otherwise, `SIGHASH_SINGLE|SIGHASH_ANYONECANPAY` MUST be used on the
 	 * HTLC signatures received from the peer, as this allows HTLC transactions to be combined with
@@ -1558,7 +1685,7 @@ static u8 *do_sign_local_htlc_tx(struct hsmd_client *c,
 	 * anyone can attach additional inputs and outputs to the tx
 	 */
 	sign_tx_input(tx, input_num, NULL, wscript, &htlc_privkey, &htlc_pubkey,
-		      SIGHASH_ALL, &sig);
+		      bitcoin_sighash_type_for_chainparams(tx->chainparams), &sig);
 	check_overgrind(&sig);
 
 	return towire_hsmd_sign_tx_reply(NULL, &sig);
@@ -1633,7 +1760,7 @@ static u8 *handle_sign_remote_htlc_tx(struct hsmd_client *c, const u8 *msg_in)
 	sign_tx_input(tx, 0, NULL, wscript, &htlc_privkey, &htlc_pubkey,
 		      option_anchor_outputs
 		      ? (SIGHASH_SINGLE|SIGHASH_ANYONECANPAY)
-		      : SIGHASH_ALL, &sig);
+		      : bitcoin_sighash_type_for_chainparams(tx->chainparams), &sig);
 	check_overgrind(&sig);
 
 	return towire_hsmd_sign_tx_reply(NULL, &sig);
@@ -1690,7 +1817,7 @@ static u8 *handle_sign_remote_commitment_tx(struct hsmd_client *c, const u8 *msg
 	sign_tx_input(tx, 0, NULL, funding_wscript,
 		      &secrets.funding_privkey,
 		      &local_funding_pubkey,
-		      SIGHASH_ALL,
+		      bitcoin_sighash_type_for_chainparams(tx->chainparams),
 		      &sig);
 	check_overgrind(&sig);
 
@@ -1736,7 +1863,7 @@ static u8 *do_sign_penalty_to_us(struct hsmd_client *c,
 		    c, msg_in, "Failed deriving revocation privkey");
 
 	return handle_sign_to_us_tx(c, msg_in, input_num, tx, &privkey, wscript,
-				    SIGHASH_ALL);
+				    bitcoin_sighash_type_for_chainparams(tx->chainparams));
 }
 
 /*~ Called from channeld: used by watchtower code. */
@@ -1793,8 +1920,13 @@ static u8 *handle_sign_anchorspend(struct hsmd_client *c, const u8 *msg_in)
 					    &peer_id, &dbid, &utxos, &psbt))
 		return hsmd_status_malformed_request(c, msg_in);
 
+	if (c->chainparams
+	    && streq(c->chainparams->network_name, "btg-regtest"))
+		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				   "Anchor spends are unsupported on BTG");
+
 	/* Sign all the UTXOs */
-	err = sign_our_inputs(utxos, psbt);
+	err = sign_our_inputs(c->chainparams, utxos, psbt);
 	if (err)
 		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR, "%s", err);
 
@@ -1844,7 +1976,7 @@ static u8 *handle_sign_htlc_tx_mingle(struct hsmd_client *c, const u8 *msg_in)
 
 	/* Sign all the UTXOs (lightningd gets the htlc input signed
 	 * separately, using hsmd_sign_any_local_htlc_tx) */
-	err = sign_our_inputs(utxos, psbt);
+	err = sign_our_inputs(c->chainparams, utxos, psbt);
 	if (err)
 		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR, "%s", err);
 
@@ -1901,7 +2033,7 @@ static u8 *handle_sign_commitment_tx(struct hsmd_client *c, const u8 *msg_in)
 	sign_tx_input(tx, 0, NULL, funding_wscript,
 		      &secrets.funding_privkey,
 		      &local_funding_pubkey,
-		      SIGHASH_ALL,
+		      bitcoin_sighash_type_for_chainparams(tx->chainparams),
 		      &sig);
 	check_overgrind(&sig);
 
@@ -2047,7 +2179,7 @@ static u8 *do_sign_remote_htlc_to_us(struct hsmd_client *c,
 	/* This is a direct sweep, not an HTLC tx, and we're the only
 	 * signer, so we use SIGHASH_ALL */
 	return handle_sign_to_us_tx(c, msg_in, input_num, tx, &privkey, wscript,
-				    SIGHASH_ALL);
+				    bitcoin_sighash_type_for_chainparams(tx->chainparams));
 }
 
 /*~ When called by onchaind */
@@ -2142,7 +2274,7 @@ static u8 *do_sign_delayed_payment_to_us(struct hsmd_client *c,
 					       "failed deriving privkey");
 
 	return handle_sign_to_us_tx(c, msg_in, input_num, tx, &privkey, wscript,
-				    SIGHASH_ALL);
+				    bitcoin_sighash_type_for_chainparams(tx->chainparams));
 }
 
 /*~ When called by onchaind */

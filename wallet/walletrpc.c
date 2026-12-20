@@ -92,6 +92,10 @@ static struct command_result *param_newaddr(struct command *cmd,
 					    const jsmntok_t *tok,
 					    enum addrtype **addrtype)
 {
+	if (chainparams->btg_forkid && !json_tok_streq(buffer, tok, "bech32"))
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+				    "btg-regtest only supports bech32 wallet addresses");
+
 	*addrtype = tal(cmd, enum addrtype);
 	if (json_tok_streq(buffer, tok, "bech32"))
 		**addrtype = ADDR_BECH32;
@@ -144,7 +148,9 @@ static struct command_result *json_newaddr(struct command *cmd,
 
 	if (!addrtype) {
 		addrtype = tal(cmd, enum addrtype);
-		if (command_deprecated_in_ok(cmd, "addresstype.defaultbech32",
+		if (chainparams->btg_forkid)
+			*addrtype = ADDR_BECH32;
+		else if (command_deprecated_in_ok(cmd, "addresstype.defaultbech32",
 					     "v25.12", "v26.12"))
 			*addrtype = ADDR_ALL;
 		else
@@ -159,8 +165,9 @@ static struct command_result *json_newaddr(struct command *cmd,
 
 	/* Generate addresses based on requested type */
 	bech32 = encode_pubkey_to_addr(cmd, &pubkey, ADDR_BECH32, NULL);
-	p2tr = encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL);
-	if (!bech32 || !p2tr) {
+	p2tr = (*addrtype & ADDR_P2TR)
+		? encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL) : NULL;
+	if (!bech32 || ((*addrtype & ADDR_P2TR) && !p2tr)) {
 		return command_fail(cmd, LIGHTNINGD,
 				    "p2wpkh address encoding failure.");
 	}
@@ -247,7 +254,7 @@ static struct command_result *json_listaddresses(struct command *cmd,
 				abort();
 			}
 		}
-		if (listaddrtypes[i].addrtype == ADDR_P2TR || listaddrtypes[i].addrtype == ADDR_ALL) {
+		if (!chainparams->btg_forkid && (listaddrtypes[i].addrtype & ADDR_P2TR)) {
 			out_p2tr = encode_pubkey_to_addr(cmd,
 								&pubkey,
 								ADDR_P2TR,
@@ -325,15 +332,6 @@ static struct command_result *json_listaddrs(struct command *cmd,
 			abort();
 		}
 
-		// p2tr
-		char *out_p2tr = encode_pubkey_to_addr(cmd,
-						       &pubkey,
-						       ADDR_P2TR,
-						       /* out_redeemscript */ NULL);
-		if (!out_p2tr) {
-			abort();
-		}
-
 		// outputs
 		json_object_start(response, NULL);
 		json_add_u64(response, "keyidx", keyidx);
@@ -341,7 +339,12 @@ static struct command_result *json_listaddrs(struct command *cmd,
 		json_add_string(response, "bech32", out_p2wpkh);
 		json_add_hex_talarr(response, "bech32_redeemscript",
 				    redeemscript_p2wpkh);
-		json_add_string(response, "p2tr", out_p2tr);
+		if (!chainparams->btg_forkid) {
+			char *out_p2tr = encode_pubkey_to_addr(cmd, &pubkey, ADDR_P2TR, NULL);
+			if (!out_p2tr)
+				abort();
+			json_add_string(response, "p2tr", out_p2tr);
+		}
 		json_object_end(response);
 	}
 	json_array_end(response);
@@ -799,6 +802,21 @@ static bool psbt_input_signed(const struct wally_psbt *psbt, size_t in)
 		&& taproot_sig_len != 0;
 }
 
+/* The generic signed check above covers partial sigs and final witnesses.
+ * A native P2WPKH input must also reject a preloaded final scriptSig. */
+static bool psbt_input_has_final_scriptsig(const struct wally_psbt *psbt,
+					   size_t in)
+{
+	size_t final_scriptsig_len;
+	int err;
+
+	tal_wally_start();
+	err = wally_psbt_get_input_final_scriptsig_len(psbt, in,
+						       &final_scriptsig_len);
+	tal_wally_end(psbt);
+	return err != WALLY_OK || final_scriptsig_len != 0;
+}
+
 static struct command_result *param_input_numbers(struct command *cmd,
 						  const char *name,
 						  const char *buffer,
@@ -873,6 +891,21 @@ static struct command_result *json_signpsbt(struct command *cmd,
 				    "No wallet inputs to sign. Are you sure you"
 				    " added inputs to this PSBT? If not, then"
 				    " there is no need to sign it.");
+
+	/* The BTG HSM refuses to sign inputs that already carry signatures.
+	 * Reject them here too, so combine_psbt cannot report the caller's
+	 * preloaded signature as a successful HSM result. */
+	if (chainparams && streq(chainparams->network_name, "btg-regtest")) {
+		for (size_t i = 0; i < psbt->num_inputs; i++) {
+			if (!input_spends_utxo(&psbt->inputs[i], utxos))
+				continue;
+			if (psbt_input_signed(psbt, i)
+			    || psbt_input_has_final_scriptsig(psbt, i))
+				return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+						    "BTG signpsbt cannot sign already-signed wallet input %zu",
+						    i);
+		}
+	}
 
 	/* libwally can't compute a sighash without outputs. */
 	if (psbt->num_outputs == 0)

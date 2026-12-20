@@ -509,7 +509,8 @@ mw_get_change_addr(struct multiwithdraw_command *mw)
 	req = jsonrpc_request_start(mw->cmd,
 				    "newaddr",
 				    &mw_after_newaddr, &mw_forward_error, mw);
-	json_add_string(req->js, "addresstype", chainparams->is_elements ? "bech32" : "p2tr");
+	json_add_string(req->js, "addresstype",
+			chainparams->is_elements || chainparams->btg_forkid ? "bech32" : "p2tr");
 	return send_outreq(req);
 }
 
@@ -523,7 +524,8 @@ mw_after_newaddr(struct command *cmd,
 	const jsmntok_t *bech32tok;
 	const u8 *script;
 
-	bech32tok = json_get_member(buf, result, chainparams->is_elements ? "bech32" : "p2tr");
+	bech32tok = json_get_member(buf, result,
+				    chainparams->is_elements || chainparams->btg_forkid ? "bech32" : "p2tr");
 	if (!bech32tok
 	 || json_to_address_scriptpubkey(mw, chainparams, buf, bech32tok,
 					 &script) != ADDRESS_PARSE_SUCCESS)

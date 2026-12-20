@@ -1202,15 +1202,17 @@ static struct command_result *json_invoice(struct command *cmd,
 		}
 	} else if (cmd->ld->unified_invoices) {
 		struct pubkey pubkey;
-		const u8 *p2tr;
+		const enum addrtype type = chainparams->btg_forkid ? ADDR_BECH32 : ADDR_P2TR;
 
 		fallback_scripts = tal_arr(cmd, const u8 *, 1);
 
-		if (!newaddr_inner(cmd, &pubkey, ADDR_P2TR))
+		if (!newaddr_inner(cmd, &pubkey, type))
 			return command_fail(cmd, LIGHTNINGD, "Keys exhausted ");
 
-		p2tr = scriptpubkey_p2tr(fallback_scripts, &pubkey);
-		fallback_scripts[0] = p2tr;
+		if (type == ADDR_BECH32)
+			fallback_scripts[0] = scriptpubkey_p2wpkh(fallback_scripts, &pubkey);
+		else
+			fallback_scripts[0] = scriptpubkey_p2tr(fallback_scripts, &pubkey);
 	}
 
 	if (preimage)

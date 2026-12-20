@@ -353,10 +353,11 @@ bool psbt_input_set_signature(struct wally_psbt *psbt, size_t in,
 	pubkey_to_der(pk_der, pubkey);
 	sig_len = signature_to_der(sig_der, sig);
 	tal_wally_start();
-	wally_psbt_input_set_sighash(&psbt->inputs[in], sig->sighash_type);
-	ok = wally_psbt_input_add_signature(&psbt->inputs[in],
-					    pk_der, sizeof(pk_der),
-					    sig_der, sig_len) == WALLY_OK;
+	ok = wally_psbt_input_set_sighash(&psbt->inputs[in],
+					  sig->sighash_type) == WALLY_OK
+		&& wally_psbt_input_add_signature(&psbt->inputs[in],
+						  pk_der, sizeof(pk_der),
+						  sig_der, sig_len) == WALLY_OK;
 	tal_wally_end(psbt);
 	return ok;
 }

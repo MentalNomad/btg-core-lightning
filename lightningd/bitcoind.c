@@ -7,6 +7,7 @@
 #include <bitcoin/feerate.h>
 #include <bitcoin/script.h>
 #include <ccan/array_size/array_size.h>
+#include <ccan/str/hex/hex.h>
 #include <ccan/io/io.h>
 #include <ccan/tal/str/str.h>
 #include <common/trace.h>
@@ -441,7 +442,7 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
 			     struct getrawblockbyheight_call *call)
 {
 	const jsmntok_t *resulttok;
-	const char *block_str, *err;
+	const char *block_str, *blockhash_str, *err;
 	struct bitcoin_blkid blkid;
 	struct bitcoin_block *blk;
 	const tal_t *ctx;
@@ -464,12 +465,24 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
 	}
 
 	err = json_scan(tmpctx, buf, resulttok, "{blockhash:%,block:%}",
-			JSON_SCAN(json_to_sha256, &blkid.shad.sha),
+			JSON_SCAN_TAL(tmpctx, json_strdup, &blockhash_str),
 			JSON_SCAN_TAL(tmpctx, json_strdup, &block_str));
 	if (err)
 		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
 				     "getrawblockbyheight",
 				     "bad 'result' field: %s", err);
+	bool blockhash_ok;
+	if (chainparams->btg_forkid)
+		blockhash_ok = bitcoin_blkid_from_hex(blockhash_str,
+						      strlen(blockhash_str), &blkid);
+	else
+		/* Preserve the existing Bitcoin/Elements callback byte order. */
+		blockhash_ok = hex_decode(blockhash_str, strlen(blockhash_str),
+					   &blkid.shad.sha, sizeof(blkid.shad.sha));
+	if (!blockhash_ok)
+		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
+				     "getrawblockbyheight",
+				     "bad 'blockhash' encoding");
 
 	blk = bitcoin_block_from_hex(tmpctx, chainparams, block_str,
 				     strlen(block_str));
@@ -477,6 +490,12 @@ getrawblockbyheight_callback(const char *buf, const jsmntok_t *toks,
 		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
 				     "getrawblockbyheight",
 				     "bad block");
+	if (chainparams->btg_forkid &&
+	    (le32_to_cpu(blk->hdr.btg_height) != call->height ||
+	     !bitcoin_blkid_eq(&blkid, &blk->hdr.hash)))
+		bitcoin_plugin_error(call->bitcoind, buf, resulttok,
+				     "getrawblockbyheight",
+				     "BTG block height or computed hash does not match RPC metadata");
 
 	call->cb(call->bitcoind, call->height, &blkid, blk, call->cb_arg);
 

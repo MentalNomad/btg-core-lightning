@@ -436,7 +436,7 @@ migrate_inflight_last_tx_to_psbt(struct lightningd *ld, struct db *db)
 		if (!db_col_signature(stmt, "inflight.last_sig", &last_sig.s))
 			abort();
 
-		last_sig.sighash_type = SIGHASH_ALL;
+		last_sig.sighash_type = bitcoin_sighash_type_for_chainparams(last_tx->chainparams);
 		if (!psbt_input_set_signature(last_tx->psbt, 0,
 					      &remote_funding_pubkey, &last_sig))
 			abort();
@@ -544,7 +544,7 @@ void migrate_last_tx_to_psbt(struct lightningd *ld, struct db *db)
 		if (!db_col_signature(stmt, "c.last_sig", &last_sig.s))
 			abort();
 
-		last_sig.sighash_type = SIGHASH_ALL;
+		last_sig.sighash_type = bitcoin_sighash_type_for_chainparams(last_tx->chainparams);
 		if (!psbt_input_set_signature(last_tx->psbt, 0,
 					      &remote_funding_pubkey, &last_sig))
 			abort();

@@ -8,6 +8,8 @@
 #include <common/json_param.h>
 #include <common/json_stream.h>
 #include <common/memleak.h>
+#include <bitcoin/block.h>
+#include <ccan/str/hex/hex.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <plugins/libplugin.h>
@@ -31,6 +33,7 @@ struct bitcoind {
 
 	/* bitcoind's version, used for compatibility checks. */
 	u32 version;
+	char *subversion;
 
 	/* How long to keep trying to contact bitcoind
 	 * before fatally exiting. */
@@ -93,6 +96,9 @@ static const char **gather_argsv(const tal_t *ctx, const char ***stdinargs, cons
 	if (bitcoind->rpcconnect)
 		add_arg(&args,
 			tal_fmt(args, "-rpcconnect=%s", bitcoind->rpcconnect));
+	else if (chainparams->btg_forkid)
+		/* Do not inherit rpcconnect from bitcoind.conf for this private chain. */
+		add_arg(&args, "-rpcconnect=127.0.0.1");
 	if (bitcoind->rpcport)
 		add_arg(&args,
 			tal_fmt(args, "-rpcport=%s", bitcoind->rpcport));
@@ -302,6 +308,42 @@ getrawblockbyheight_notfound(struct command *cmd)
 	return command_finished(cmd, response);
 }
 
+/* Fail closed if a qualified BTG backend has rolled below its fork boundary.
+ * Called on block polling and transaction broadcast, which continue after the
+ * initial backend qualification has completed.
+ */
+static struct command_result *require_btg_postfork_tip(struct command *cmd)
+{
+	struct bcli_result *res;
+	const jsmntok_t *toks;
+	u32 blocks;
+	const char *err;
+
+	if (!chainparams->btg_forkid)
+		return NULL;
+
+	res = run_bitcoin_cli(cmd, cmd->plugin, "getblockchaininfo", NULL);
+	if (res->exitstatus != 0)
+		return command_err(cmd, res, "unable to verify BTG backend tip");
+
+	toks = json_parse_simple(res->output, res->output, res->output_len);
+	if (!toks)
+		return command_err(cmd, res, "bad JSON from BTG backend tip check");
+
+	err = json_scan(tmpctx, res->output, toks, "{blocks:%}",
+			JSON_SCAN(json_to_number, &blocks));
+	if (err)
+		return command_err(cmd, res,
+				    tal_fmt(tmpctx,
+					    "bad BTG backend tip response: %s", err));
+
+	if (blocks < 2001)
+		return command_err(cmd, res,
+				    "BTG backend tip is below the qualified post-fork boundary");
+
+	return NULL;
+}
+
 /* Get peers that support NODE_NETWORK (full nodes).
  * Returns array of peer ids, or empty array if none found. */
 static int *get_fullnode_peers(const tal_t *ctx, struct command *cmd)
@@ -361,6 +403,10 @@ static struct command_result *getrawblockbyheight(struct command *cmd,
 	           NULL))
 		return command_param_failed();
 
+	struct command_result *tip_err = require_btg_postfork_tip(cmd);
+	if (tip_err)
+		return tip_err;
+
 	res = run_bitcoin_cli(cmd, cmd->plugin, "getblockhash",
 			      tal_fmt(tmpctx, "%u", *height), NULL);
 
@@ -403,7 +449,8 @@ static struct command_result *getrawblockbyheight(struct command *cmd,
 		}
 
 		/* Try fetching from peers if bitcoind >= 23.0.0 */
-		if (bitcoind->version >= BITCOIND_VERSION_GETBLOCKFROMPEER) {
+		if (!chainparams->btg_forkid &&
+		    bitcoind->version >= BITCOIND_VERSION_GETBLOCKFROMPEER) {
 			if (!peers)
 				peers = get_fullnode_peers(cmd, cmd);
 
@@ -484,6 +531,9 @@ static struct command_result *getchaininfo(struct command *cmd,
 			JSON_SCAN(json_to_bool, &ibd));
 	if (err)
 		return command_err(cmd, res, tal_fmt(tmpctx, "bad JSON: %s", err));
+
+	if (chainparams->btg_forkid && blocks < 2001)
+		return command_err(cmd, res, "BTG backend tip is below the qualified post-fork boundary");
 
 	if (bitcoind->dev_ignore_ibd)
 		ibd = false;
@@ -657,6 +707,10 @@ static struct command_result *sendrawtransaction(struct command *cmd,
 	           NULL))
 		return command_param_failed();
 
+	struct command_result *tip_err = require_btg_postfork_tip(cmd);
+	if (tip_err)
+		return tip_err;
+
 	if (*allowhighfees) {
 			highfeesarg = "0";
 	} else
@@ -761,9 +815,10 @@ static void parse_getnetworkinfo_result(struct plugin *p, const char *buf)
 			   buf);
 
 	/* Check that we have a fully-featured `estimatesmartfee`. */
-	err = json_scan(tmpctx, buf, result, "{version:%,localrelay:%}",
+	err = json_scan(tmpctx, buf, result, "{version:%,localrelay:%,subversion:%}",
 			JSON_SCAN(json_to_u32, &bitcoind->version),
-			JSON_SCAN(json_to_bool, &tx_relay));
+			JSON_SCAN(json_to_bool, &tx_relay),
+			JSON_SCAN_TAL(bitcoind, json_strdup, &bitcoind->subversion));
 	if (err)
 		plugin_err(p, "%s.  Got '%.*s'. Can not"
 			   " continue without proceeding to sanity checks.",
@@ -783,10 +838,88 @@ static void parse_getnetworkinfo_result(struct plugin *p, const char *buf)
 	tal_free(result);
 }
 
+static struct bcli_result *btg_rpc(struct plugin *p, const char *method,
+				   const char *arg, const char *arg2)
+{
+	const char **args = gather_args(bitcoind, NULL, method, arg, arg2, NULL);
+	struct bcli_result *res = execute_bitcoin_cli(bitcoind, p, args, NULL);
+	tal_free(args);
+	if (res->exitstatus != 0)
+		plugin_err(p, "BTG backend qualification RPC '%s' failed: %s",
+			   method, res->output);
+	return res;
+}
+
+/* Refuse the shared Bitcoin regtest backend unless it proves the BTG chain,
+ * ForkID boundary and extended block codec that this network requires. */
+static void verify_btg_backend(struct plugin *p)
+{
+	struct bcli_result *res;
+	const jsmntok_t *tokens;
+	const char *chain, *err;
+	u32 blocks;
+	const char *hashes[3];
+	char *hash_storage[3];
+	const u32 heights[] = {0, 2000, 2001};
+	const u32 solution_sizes[] = {0, 36, 68};
+	char expected_genesis[hex_str_size(sizeof(struct bitcoin_blkid))];
+
+	res = btg_rpc(p, "getblockchaininfo", NULL, NULL);
+	tokens = json_parse_simple(res->output, res->output, res->output_len);
+	if (!tokens)
+		plugin_err(p, "BTG backend returned invalid getblockchaininfo JSON");
+	err = json_scan(tmpctx, res->output, tokens, "{chain:%,blocks:%}",
+			JSON_SCAN_TAL(tmpctx, json_strdup, &chain),
+			JSON_SCAN(json_to_u32, &blocks));
+	if (err || !streq(chain, "regtest") || blocks < 2001)
+		plugin_err(p, "btg-regtest requires a regtest Core chain at height 2001 or later");
+	tal_free(tokens);
+	tal_free(res);
+
+	bitcoin_blkid_to_hex(&chainparams->genesis_blockhash, expected_genesis,
+			     sizeof(expected_genesis));
+	for (size_t i = 0; i < ARRAY_SIZE(heights); i++) {
+		char height_arg[12];
+		snprintf(height_arg, sizeof(height_arg), "%u", heights[i]);
+		res = btg_rpc(p, "getblockhash", height_arg, NULL);
+		res->output[strcspn(res->output, "\r\n")] = '\0';
+		hash_storage[i] = tal_strdup(tmpctx, res->output);
+		tal_free(res);
+		hashes[i] = hash_storage[i];
+		if (i == 0 && !streq(hashes[i], expected_genesis))
+			plugin_err(p, "btg-regtest Core genesis does not match the configured BTG regtest identity");
+	}
+
+	for (size_t i = 1; i < ARRAY_SIZE(heights); i++) {
+		res = btg_rpc(p, "getblock", hashes[i], "0");
+		struct bitcoin_block *block = bitcoin_block_from_hex(tmpctx, chainparams,
+							       res->output, res->output_len);
+		struct bitcoin_blkid blkid;
+		char actual_hash[hex_str_size(sizeof(struct bitcoin_blkid))];
+		tal_free(res);
+		if (!block || le32_to_cpu(block->hdr.btg_height) != heights[i] ||
+		    le32_to_cpu(block->hdr.btg_solution_size) != solution_sizes[i])
+			plugin_err(p, "BTG Core block %u has incompatible extended header framing", heights[i]);
+		bitcoin_block_blkid(block, &blkid);
+		bitcoin_blkid_to_hex(&blkid, actual_hash, sizeof(actual_hash));
+		if (!streq(actual_hash, hashes[i]))
+			plugin_err(p, "BTG Core block %u raw header hash does not match getblockhash", heights[i]);
+		tal_free(block);
+	}
+	plugin_log(p, LOG_INFORM,
+		   "BTG Core backend authenticated: regtest genesis, H2000/H2001 ForkID boundary, BTG extended block hashes");
+}
+
 static void wait_and_check_bitcoind(struct plugin *p)
 {
 	struct bcli_result *res;
 	const char **cmd;
+
+	if (chainparams->btg_forkid && bitcoind->rpcconnect &&
+	    !streq(bitcoind->rpcconnect, "127.0.0.1") &&
+	    !streq(bitcoind->rpcconnect, "localhost") &&
+	    !streq(bitcoind->rpcconnect, "::1"))
+		plugin_err(p, "btg-regtest requires a loopback-only Bitcoin Core RPC endpoint");
 
 	/* Special case: -rpcwait flags go on command line, not stdin */
 	cmd = gather_args(bitcoind, NULL, "-rpcwait", "-rpcwaittimeout=30",
@@ -804,6 +937,12 @@ static void wait_and_check_bitcoind(struct plugin *p)
 					 res->args, res->exitstatus, res->output));
 
 	parse_getnetworkinfo_result(p, res->output);
+	if (chainparams->btg_forkid) {
+		if (bitcoind->version != chainparams->cli_min_supported_version ||
+		    !streq(bitcoind->subversion, "/Bitcoin Gold:31.1.0/"))
+			plugin_err(p, "btg-regtest requires the qualified Bitcoin Gold Core 31.1.0 backend");
+		verify_btg_backend(p);
+	}
 
 	tal_free(cmd);
 	tal_free(res);
@@ -820,7 +959,7 @@ static const char *init(struct command *init_cmd, const char *buffer UNUSED,
 	wait_and_check_bitcoind(init_cmd->plugin);
 
 	/* Usually we fake up fees in regtest */
-	if (streq(chainparams->network_name, "regtest"))
+	if (streq(chainparams->network_name, "regtest") || chainparams->btg_forkid)
 		bitcoind->fake_fees = !bitcoind->dev_no_fake_fees;
 	else
 		bitcoind->fake_fees = false;

@@ -26,6 +26,11 @@ struct bitcoin_block_hdr {
 	le32 timestamp;
 	le32 target;
 	le32 nonce;
+	/* BTG RPC/block wire metadata; zero for Bitcoin and Elements. */
+	le32 btg_height;
+	u8 btg_reserved[28];
+	u8 btg_nonce_high[28];
+	le32 btg_solution_size;
 	struct bitcoin_blkid hash;
 };
 

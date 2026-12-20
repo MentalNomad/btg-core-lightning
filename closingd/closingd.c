@@ -208,7 +208,7 @@ static void send_offer(struct per_peer_state *pps,
 	} else
 		close_tlvs = NULL;
 
-	assert(our_sig.sighash_type == SIGHASH_ALL);
+	assert(our_sig.sighash_type == bitcoin_sighash_type_for_chainparams(chainparams));
 	msg = towire_closing_signed(NULL, channel_id, fee_to_offer, &our_sig.s,
 				    close_tlvs);
 
@@ -287,7 +287,7 @@ receive_offer(struct per_peer_state *pps,
 			msg = tal_free(msg);
 	} while (!msg);
 
-	their_sig.sighash_type = SIGHASH_ALL;
+	their_sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
 	if (!fromwire_closing_signed(msg, msg, &their_channel_id,
 				     &received_fee, &their_sig.s,
 				     &close_tlvs))

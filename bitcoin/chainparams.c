@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <bitcoin/chainparams.h>
 #include <ccan/array_size/array_size.h>
+#include <common/utils.h>
 #include <ccan/tal/str/str.h>
 
 /* Version codes for BIP32 extended keys in libwally-core.
@@ -80,6 +81,34 @@ const struct chainparams networks[] = {
      .when_lightning_became_cool = 1,
      .p2pkh_version = 111,
      .p2sh_version = 196,
+     .testnet = true,
+     .fee_asset_tag = NULL,
+     .bip32_key_version = {.bip32_pubkey_version = BIP32_VER_TEST_PUBLIC,
+			   .bip32_privkey_version = BIP32_VER_TEST_PRIVATE},
+     .is_elements = false},
+    {.network_name = "btg-regtest",
+     .onchain_hrp = "btgrt",
+     .lightning_hrp = "btgrt",
+     .bip70_name = "regtest",
+     /* BTG regtest shares Bitcoin regtest's genesis/BOLT chain hash. */
+     .genesis_blockhash = {{{.u.u8 = {0x06, 0x22, 0x6e, 0x46, 0x11, 0x1a, 0x0b,
+				      0x59, 0xca, 0xaf, 0x12, 0x60, 0x43, 0xeb,
+				      0x5b, 0xbf, 0x28, 0xc3, 0x4f, 0x3a, 0x5e,
+				      0x33, 0x2a, 0x1f, 0xc7, 0xb2, 0xb7, 0x3c,
+				      0xf1, 0x88, 0x91, 0x0f}}}},
+     .rpc_port = 18443,
+     .ln_port = 29846,
+     .cli = "bitcoin-cli",
+     .cli_args = "-regtest",
+     .cli_min_supported_version = 310100,
+     .dust_limit = { 546 },
+     .max_funding = AMOUNT_SAT_INIT((1 << 24) - 1),
+     .max_payment = AMOUNT_MSAT_INIT(0xFFFFFFFFULL),
+     .max_supply = AMOUNT_SAT_INIT(2100000000000000),
+     .when_lightning_became_cool = 1,
+     .p2pkh_version = 111,
+     .p2sh_version = 196,
+     .btg_forkid = 79,
      .testnet = true,
      .fee_asset_tag = NULL,
      .bip32_key_version = {.bip32_pubkey_version = BIP32_VER_TEST_PUBLIC,
@@ -226,6 +255,11 @@ const struct chainparams *chainparams_for_network(const char *network_name)
 
 const struct chainparams *chainparams_by_chainhash(const struct bitcoin_blkid *chain_hash)
 {
+	/* The BOLT chain hash can be shared (BTG regtest and Bitcoin regtest).
+	 * Prefer the explicitly selected network when it matches. */
+	if (chainparams &&
+	    bitcoin_blkid_eq(chain_hash, &chainparams->genesis_blockhash))
+		return chainparams;
 	for (size_t i = 0; i < ARRAY_SIZE(networks); i++) {
 		if (bitcoin_blkid_eq(chain_hash, &networks[i].genesis_blockhash)) {
 			return &networks[i];

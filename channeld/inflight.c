@@ -1,6 +1,7 @@
 #include "config.h"
 #include <bitcoin/psbt.h>
 #include <bitcoin/short_channel_id.h>
+#include <bitcoin/signature.h>
 #include <channeld/inflight.h>
 #include <wire/wire.h>
 
@@ -17,7 +18,17 @@ struct inflight *fromwire_inflight(const tal_t *ctx, const u8 **cursor, size_t *
 	int has_tx = fromwire_u8(cursor, max);
 	if(has_tx) {
 		inflight->last_tx = fromwire_bitcoin_tx(inflight, cursor, max);
+		if (!*cursor || !inflight->last_tx || !inflight->last_tx->chainparams) {
+			fromwire_fail(cursor, max);
+			return inflight;
+		}
 		fromwire_bitcoin_signature(cursor, max, &inflight->last_sig);
+		if (!*cursor)
+			return inflight;
+		if (inflight->last_sig.sighash_type
+		    != bitcoin_sighash_type_for_chainparams(
+			    inflight->last_tx->chainparams))
+			fromwire_fail(cursor, max);
 	}
 	else {
 		inflight->last_tx = NULL;

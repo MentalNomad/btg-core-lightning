@@ -116,8 +116,7 @@ wallet_commit_channel(struct lightningd *ld,
 	 */
 	assert(!(uc->got_offer && uc->fc));
 
-	/* FIXME: P2TR for elements! */
-	if (chainparams->is_elements)
+	if (chainparams->is_elements || chainparams->btg_forkid)
 		addrtype = ADDR_BECH32;
 	else if (feature_negotiated(ld->our_features,
 				    uc->peer->their_features,
