@@ -9,6 +9,7 @@ struct sha256;
 struct sha256_double;
 struct sha256_ctx;
 struct bitcoin_tx;
+struct chainparams;
 struct pubkey;
 struct privkey;
 struct bitcoin_tx_output;
@@ -18,6 +19,7 @@ enum sighash_type {
     SIGHASH_ALL = 1,
     SIGHASH_NONE = 2,
     SIGHASH_SINGLE = 3,
+    SIGHASH_FORKID = 0x40,
     SIGHASH_ANYONECANPAY = 0x80
 };
 
@@ -37,6 +39,7 @@ static inline bool sighash_anyonecanpay(enum sighash_type sighash_type)
 static inline bool sighash_type_valid(const enum sighash_type sighash_type)
 {
 	return sighash_type == SIGHASH_ALL
+		|| sighash_type == (SIGHASH_ALL|SIGHASH_FORKID)
 		|| sighash_type == (SIGHASH_SINGLE|SIGHASH_ANYONECANPAY);
 }
 
@@ -58,6 +61,8 @@ struct bitcoin_signature {
  * @sighash_type - sighash_type to hash for
  * @dest - hash result
  */
+enum sighash_type bitcoin_sighash_type_for_chainparams(const struct chainparams *cp);
+
 void bitcoin_tx_hash_for_sig(const struct bitcoin_tx *tx, unsigned int in,
 			     const u8 *script,
 			     enum sighash_type sighash_type,

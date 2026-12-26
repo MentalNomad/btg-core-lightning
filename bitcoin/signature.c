@@ -3,8 +3,11 @@
 #include <bitcoin/privkey.h>
 #include <bitcoin/psbt.h>
 #include <bitcoin/pubkey.h>
+#include <bitcoin/script.h>
+#include <bitcoin/shadouble.h>
 #include <bitcoin/signature.h>
 #include <bitcoin/tx.h>
+#include <ccan/crypto/sha256/sha256.h>
 #include <ccan/mem/mem.h>
 #include <common/utils.h>
 #include <secp256k1_schnorrsig.h>
@@ -117,6 +120,95 @@ void sign_hash(const struct privkey *privkey,
 	assert(ok);
 }
 
+/* BTG uses the BCH-style BIP143 digest with the fork-id in the high 24
+ * bits of the final sighash word.  libwally interprets bit 0x40 as
+ * ANYPREVOUT for Bitcoin, so keep this implementation local to the BTG
+ * chainparams and to the single supported mode, ALL|FORKID. */
+static bool chainparams_is_btg(const struct chainparams *cp)
+{
+	return cp && streq(cp->network_name, "btg-regtest")
+		&& cp->btg_forkid == 79;
+}
+
+enum sighash_type bitcoin_sighash_type_for_chainparams(const struct chainparams *cp)
+{
+	if (cp && streq(cp->network_name, "btg-regtest"))
+		return cp->btg_forkid == 79
+			? SIGHASH_ALL|SIGHASH_FORKID
+			: (enum sighash_type)0;
+	if (cp && cp->btg_forkid != 0)
+		return (enum sighash_type)0;
+	return SIGHASH_ALL;
+}
+
+static void sha256d_ctx(struct sha256_ctx *ctx, struct sha256 *out)
+{
+	struct sha256_double double_hash;
+
+	sha256_double_done(ctx, &double_hash);
+	*out = double_hash.sha;
+}
+
+static void btg_bip143_hash(const struct bitcoin_tx *tx, unsigned int in,
+			    const u8 *script, u32 forkid,
+			    struct sha256_double *dest)
+{
+	struct sha256 hash_prevouts, hash_sequence, hash_outputs;
+	struct sha256_ctx ctx;
+	u8 lenbuf[VARINT_MAX_LEN];
+	struct amount_sat amount;
+	size_t len;
+
+	assert(in < tx->wtx->num_inputs);
+	assert(forkid == 79);
+	assert(tx->psbt != NULL);
+	assert(script != NULL);
+
+	/* hashPrevouts = SHA256d(outpoint_0 || ... || outpoint_n) */
+	sha256_init(&ctx);
+	for (size_t i = 0; i < tx->wtx->num_inputs; i++) {
+		sha256_update(&ctx, tx->wtx->inputs[i].txhash,
+			      sizeof(tx->wtx->inputs[i].txhash));
+		sha256_le32(&ctx, tx->wtx->inputs[i].index);
+	}
+	sha256d_ctx(&ctx, &hash_prevouts);
+
+	/* hashSequence = SHA256d(sequence_0 || ... || sequence_n) */
+	sha256_init(&ctx);
+	for (size_t i = 0; i < tx->wtx->num_inputs; i++)
+		sha256_le32(&ctx, tx->wtx->inputs[i].sequence);
+	sha256d_ctx(&ctx, &hash_sequence);
+
+	/* hashOutputs = SHA256d(amount || varint(script length) || script)* */
+	sha256_init(&ctx);
+	for (size_t i = 0; i < tx->wtx->num_outputs; i++) {
+		sha256_le64(&ctx, tx->wtx->outputs[i].satoshi);
+		len = varint_put(lenbuf, tx->wtx->outputs[i].script_len);
+		sha256_update(&ctx, lenbuf, len);
+		sha256_update(&ctx, tx->wtx->outputs[i].script,
+			      tx->wtx->outputs[i].script_len);
+	}
+	sha256d_ctx(&ctx, &hash_outputs);
+
+	amount = psbt_input_get_amount(tx->psbt, in);
+	sha256_init(&ctx);
+	sha256_le32(&ctx, tx->wtx->version);
+	sha256_update(&ctx, hash_prevouts.u.u8, sizeof(hash_prevouts));
+	sha256_update(&ctx, hash_sequence.u.u8, sizeof(hash_sequence));
+	sha256_update(&ctx, tx->wtx->inputs[in].txhash,
+		      sizeof(tx->wtx->inputs[in].txhash));
+	sha256_le32(&ctx, tx->wtx->inputs[in].index);
+	len = varint_put(lenbuf, tal_bytelen(script));
+	sha256_update(&ctx, lenbuf, len);
+	sha256_update(&ctx, script, tal_bytelen(script));
+	sha256_le64(&ctx, amount.satoshis);
+	sha256_le32(&ctx, tx->wtx->inputs[in].sequence);
+	sha256_update(&ctx, hash_outputs.u.u8, sizeof(hash_outputs));
+	sha256_le32(&ctx, tx->wtx->locktime);
+	sha256_le32(&ctx, (forkid << 8) | (SIGHASH_ALL|SIGHASH_FORKID));
+	sha256_double_done(&ctx, dest);
+}
+
 void bitcoin_tx_hash_for_sig(const struct bitcoin_tx *tx, unsigned int in,
 			     const u8 *script,
 			     enum sighash_type sighash_type,
@@ -127,6 +219,15 @@ void bitcoin_tx_hash_for_sig(const struct bitcoin_tx *tx, unsigned int in,
 	u64 input_val_sats;
 	struct amount_sat input_amt;
 	int flags = WALLY_TX_FLAG_USE_WITNESS;
+
+	if (tx->chainparams
+	    && streq(tx->chainparams->network_name, "btg-regtest")) {
+		assert(tx->chainparams->btg_forkid == 79);
+		assert(sighash_type == (SIGHASH_ALL|SIGHASH_FORKID));
+		btg_bip143_hash(tx, in, script, tx->chainparams->btg_forkid, dest);
+		return;
+	}
+	assert(sighash_type != (SIGHASH_ALL|SIGHASH_FORKID));
 
 	input_amt = psbt_input_get_amount(tx->psbt, in);
 	input_val_sats = input_amt.satoshis; /* Raw: type conversion */
@@ -163,6 +264,9 @@ void sign_tx_input(const struct bitcoin_tx *tx,
 	const u8 *script = use_segwit ? witness_script : subscript;
 
 	assert(sighash_type_valid(sighash_type));
+	assert(chainparams_is_btg(tx->chainparams)
+	       ? sighash_type == (SIGHASH_ALL|SIGHASH_FORKID)
+	       : sighash_type != (SIGHASH_ALL|SIGHASH_FORKID));
 
 	sig->sighash_type = sighash_type;
 	bitcoin_tx_hash_for_sig(tx, in, script, sighash_type, &hash);
@@ -202,8 +306,16 @@ bool check_tx_sig(const struct bitcoin_tx *tx, size_t input_num,
 	const u8 *script = use_segwit ? witness_script : redeemscript;
 	bool ret;
 
+	/* BTG only signs with ALL|FORKID. */
+	if (tx->chainparams
+	    && streq(tx->chainparams->network_name, "btg-regtest")) {
+		if (tx->chainparams->btg_forkid != 79
+		    || sig->sighash_type != (SIGHASH_ALL|SIGHASH_FORKID))
+			return false;
+	} else if (sig->sighash_type == (SIGHASH_ALL|SIGHASH_FORKID)) {
+		return false;
 	/* We only support a limited subset of sighash types. */
-	if (sig->sighash_type != SIGHASH_ALL) {
+	} else if (sig->sighash_type != SIGHASH_ALL) {
 		if (!witness_script)
 			return false;
 		if (sig->sighash_type != (SIGHASH_SINGLE|SIGHASH_ANYONECANPAY))

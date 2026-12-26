@@ -706,6 +706,8 @@ static char *opt_force_channel_secrets(const char *optarg,
 static char *opt_force_featureset(const char *optarg,
 				  struct lightningd *ld)
 {
+	if (chainparams->btg_forkid)
+		return "--force-features is not supported for btg-regtest";
 	char **parts = tal_strsplit(tmpctx, optarg, "/", STR_EMPTY_OK);
 	if (tal_count(parts) != NUM_FEATURE_PLACE + 1) {
 		if (!strstarts(optarg, "-") && !strstarts(optarg, "+"))
@@ -774,6 +776,8 @@ static char *opt_set_crash_timeout(const char *arg, struct lightningd *ld)
 	alarm(time);
 	return NULL;
 }
+
+static char *opt_set_any_channel_type(void *arg);
 
 static void dev_register_opts(struct lightningd *ld)
 {
@@ -906,7 +910,7 @@ static void dev_register_opts(struct lightningd *ld)
 		       &ld->config.allowdustreserve,
 		       "If true, we allow the `fundchannel` RPC command and the `openchannel` plugin hook to set a reserve that is below the dust limit.");
 	clnopt_noarg("--dev-any-channel-type", OPT_DEV,
-		     opt_set_bool,
+		     opt_set_any_channel_type,
 		     &ld->dev_any_channel_type,
 		     "Allow sending any channel type, and accept any");
 	clnopt_noarg("--dev-allow-shutdown-destination-change", OPT_DEV,
@@ -1247,8 +1251,18 @@ static char *opt_set_wumbo(struct lightningd *ld)
 	return NULL;
 }
 
+static char *opt_set_any_channel_type(void *arg)
+{
+	bool *dev_any_channel_type = arg;
+	if (chainparams->btg_forkid)
+		return "--dev-any-channel-type is not supported for btg-regtest";
+	return opt_set_bool(dev_any_channel_type);
+}
+
 static char *opt_set_dual_fund(struct lightningd *ld)
 {
+	if (chainparams->btg_forkid)
+		return "dual funding is not qualified for btg-regtest";
 	/* Dual funding implies static remotkey */
 	feature_set_or(ld->our_features,
 		       take(feature_set_for_feature(NULL,
@@ -1261,6 +1275,8 @@ static char *opt_set_dual_fund(struct lightningd *ld)
 
 static char *opt_set_splicing(struct lightningd *ld)
 {
+	if (chainparams->btg_forkid)
+		return "splicing is not qualified for btg-regtest";
 	/* Show deprecation warning */
 	if (!opt_deprecated_ok(ld, "experimental_splicing", NULL,
 			       "v26.04", "v27.04"))
@@ -1866,6 +1882,35 @@ void handle_early_opts(struct lightningd *ld, int argc, char *argv[])
 	else
 		ld->config = mainnet_config;
 
+	/* BTG regtest has no qualified public peer discovery or channel peers. */
+	if (chainparams->btg_forkid) {
+		ld->config.use_dns = false;
+		ld->config.ip_discovery = OPT_AUTOBOOL_FALSE;
+	}
+
+	/* These capabilities have not been qualified for BTG regtest. */
+	if (chainparams->btg_forkid) {
+		static const u32 unsupported[] = {
+			OPT_ZEROCONF,
+			OPT_SHUTDOWN_ANYSEGWIT,
+			OPT_ANCHOR_OUTPUTS_DEPRECATED,
+			OPT_ANCHORS_ZERO_FEE_HTLC_TX,
+			OPT_SPLICE,
+			OPT_DUAL_FUND,
+		};
+		for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++) {
+			for (size_t p = 0; p < NUM_FEATURE_PLACE; p++) {
+				/* Remove both required and optional bit forms
+				 * directly. Deprecated feature IDs may not have
+				 * a feature-table entry. */
+				featurebits_unset(&ld->our_features->bits[p],
+						  COMPULSORY_FEATURE(unsupported[i]));
+				featurebits_unset(&ld->our_features->bits[p],
+						  OPTIONAL_FEATURE(unsupported[i]));
+			}
+		}
+	}
+
 	/* No anchors if we're elements */
 	if (chainparams->is_elements) {
 		feature_set_sub(ld->our_features,
@@ -1874,7 +1919,7 @@ void handle_early_opts(struct lightningd *ld, int argc, char *argv[])
 	}
 
 	/* Set the ln_port given from chainparams */
-	ld->config.ip_discovery_port = chainparams->ln_port;
+	ld->config.ip_discovery_port = chainparams->btg_forkid ? 0 : chainparams->ln_port;
 
 	/* Now we can initialize wallet_dsn */
 	ld->wallet_dsn = tal_fmt(ld, "sqlite3://%s/lightningd.sqlite3",

@@ -665,7 +665,7 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 	if (local_shutdown_scriptpubkey) {
 		channel->shutdown_scriptpubkey[LOCAL]
 			= tal_steal(channel, local_shutdown_scriptpubkey);
-	} else if (anysegwit) {
+	} else if (anysegwit && !chainparams->btg_forkid) {
 		channel->shutdown_scriptpubkey[LOCAL]
 			= p2tr_for_keyidx(channel, channel->peer->ld,
 						channel->final_key_idx);

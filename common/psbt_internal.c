@@ -3,6 +3,7 @@
 #include <bitcoin/psbt.h>
 #include <bitcoin/pubkey.h>
 #include <bitcoin/script.h>
+#include <bitcoin/signature.h>
 #include <ccan/tal/str/str.h>
 #include <common/psbt_internal.h>
 #include <common/psbt_open.h>
@@ -240,7 +241,8 @@ psbt_to_witnesses(const tal_t *ctx,
 /* A P2WPKH witness is always a signature and a compressed pubkey.
  * No byte cap: the shape is fixed. */
 static const char *check_p2wpkh_witness(const tal_t *ctx,
-					const struct witness_element *elems)
+					const struct witness_element *elems,
+					enum sighash_type sighash_type)
 {
 	size_t n = tal_count(elems);
 
@@ -256,10 +258,16 @@ static const char *check_p2wpkh_witness(const tal_t *ctx,
 			       "P2WPKH public key is %zu bytes",
 			       elems[1].len);
 	/* Sighash byte sits after the DER signature. No interpreter. */
-	if (elems[0].len == 0 || elems[0].data[elems[0].len - 1] != SIGHASH_ALL)
+	if (elems[0].len == 0
+	    || elems[0].data[elems[0].len - 1] != sighash_type) {
+		if (sighash_type == (SIGHASH_ALL|SIGHASH_FORKID))
+			return tal_fmt(ctx,
+				       "witness is non-standard: "
+				       "P2WPKH signature uses the wrong sighash type");
 		return tal_fmt(ctx,
 			       "witness is non-standard: "
 			       "P2WPKH signature is not SIGHASH_ALL");
+	}
 	return NULL;
 }
 
@@ -381,11 +389,18 @@ const char *check_tx_signatures_witness(const tal_t *ctx,
 
 	script = spent_scriptpubkey(in, &script_len);
 	if (script && is_p2wpkh(script, script_len, NULL))
-		return check_p2wpkh_witness(ctx, elems);
-	if (script && is_p2wsh(script, script_len, NULL))
+		return check_p2wpkh_witness(ctx, elems,
+					   bitcoin_sighash_type_for_chainparams(chainparams));
+	if (script && is_p2wsh(script, script_len, NULL)) {
+		if (chainparams && streq(chainparams->network_name, "btg-regtest"))
+			return tal_fmt(ctx, "BTG funding witness supports only P2WPKH");
 		return check_p2wsh_witness(ctx, elems);
-	if (script && is_p2tr(script, script_len, NULL))
+	}
+	if (script && is_p2tr(script, script_len, NULL)) {
+		if (chainparams && streq(chainparams->network_name, "btg-regtest"))
+			return tal_fmt(ctx, "BTG funding witness supports only P2WPKH");
 		return check_p2tr_witness(ctx, elems);
+	}
 
 	return tal_fmt(ctx,
 		       "witness is non-standard: "

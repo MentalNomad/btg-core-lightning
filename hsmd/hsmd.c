@@ -261,6 +261,7 @@ static struct client *new_client(const tal_t *ctx,
 		c->hsmd_client =
 		    hsmd_client_new_peer(c, c->capabilities, dbid, id, c);
 	}
+	c->hsmd_client->chainparams = c->chainparams;
 
 	return c;
 }
@@ -568,6 +569,7 @@ static struct io_plan *init_hsm(struct io_conn *conn,
 	/* Once we have read the init message we know which params the master
 	 * will use */
 	c->chainparams = chainparams;
+	c->hsmd_client->chainparams = chainparams;
 	maybe_create_new_hsm(hsm_passphrase);
 	load_hsm(hsm_passphrase);
 

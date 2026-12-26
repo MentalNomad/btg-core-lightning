@@ -5,6 +5,7 @@
 #include <ccan/mem/mem.h>
 #include <ccan/str/hex/hex.h>
 #include <common/utils.h>
+#include <wire/wire.h>
 
 /* Sets *cursor to NULL and returns NULL when a pull fails. */
 static const u8 *pull(const u8 **cursor, size_t *max, void *copy, size_t n)
@@ -42,7 +43,7 @@ static u64 pull_varint(const u8 **cursor, size_t *max)
 	size_t len;
 
 	len = varint_get(*cursor, *max, &ret);
-	if (len == 0) {
+	if (len == 0 || len != varint_size(ret)) {
 		*cursor = NULL;
 		*max = 0;
 		return 0;
@@ -145,6 +146,7 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 	size_t len, i, num, templen;
 	struct sha256_ctx shactx;
 	bool is_dynafed;
+	bool is_btg;
 	u32 height;
 
 	if (hexlen && hex[hexlen-1] == '\n')
@@ -160,6 +162,7 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 		return tal_free(b);
 
 	sha256_init(&shactx);
+	is_btg = chainparams->btg_forkid != 0;
 
 	b->hdr.version = pull_le32(&p, &len);
 	sha256_le32(&shactx, b->hdr.version);
@@ -169,6 +172,20 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 
 	pull(&p, &len, &b->hdr.merkle_hash, sizeof(b->hdr.merkle_hash));
 	sha256_update(&shactx, &b->hdr.merkle_hash, sizeof(b->hdr.merkle_hash));
+
+	if (is_btg) {
+		b->hdr.btg_height = cpu_to_le32(pull_le32(&p, &len));
+		/* Reserved words are canonical zero in BTG's extended block header. */
+		pull(&p, &len, b->hdr.btg_reserved, sizeof(b->hdr.btg_reserved));
+		if (!p)
+			return tal_free(b);
+		if (le32_to_cpu(b->hdr.btg_height) < 2000) {
+			for (size_t r = 0; r < sizeof(b->hdr.btg_reserved); r++) {
+				if (b->hdr.btg_reserved[r] != 0)
+					return tal_free(b);
+			}
+		}
+	}
 
 	b->hdr.timestamp = pull_le32(&p, &len);
 	sha256_le32(&shactx, b->hdr.timestamp);
@@ -202,14 +219,52 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 
 		b->hdr.nonce = pull_le32(&p, &len);
 		sha256_le32(&shactx, b->hdr.nonce);
+		if (is_btg) {
+			pull(&p, &len, b->hdr.btg_nonce_high, sizeof(b->hdr.btg_nonce_high));
+			if (!p)
+				return tal_free(b);
+			size_t ext_prefix_len = p - linear_tx;
+			u64 solution_len = pull_varint(&p, &len);
+			u32 btg_height = le32_to_cpu(b->hdr.btg_height);
+			if (!p || solution_len > 1344 || solution_len > len)
+				return tal_free(b);
+			if (btg_height < 2000) {
+				for (size_t n = 0; n < sizeof(b->hdr.btg_nonce_high); n++) {
+					if (b->hdr.btg_nonce_high[n] != 0)
+						return tal_free(b);
+				}
+				if (solution_len != 0)
+					return tal_free(b);
+			} else if ((btg_height == 2000 && solution_len != 36) ||
+				   (btg_height >= 2001 && solution_len != 68)) {
+				return tal_free(b);
+			}
+			b->hdr.btg_solution_size = cpu_to_le32(solution_len);
+			if (le32_to_cpu(b->hdr.btg_height) >= 2000) {
+				/* Post-fork BTG block IDs cover the canonical extended header. */
+				sha256_init(&shactx);
+				sha256_update(&shactx, linear_tx, ext_prefix_len);
+				u8 compact[VARINT_MAX_LEN];
+				size_t compact_len = varint_put(compact, solution_len);
+				sha256_update(&shactx, compact, compact_len);
+				sha256_update(&shactx, p, solution_len);
+			}
+			pull(&p, &len, NULL, solution_len);
+		}
 	}
+	if (!p)
+		return tal_free(b);
 	sha256_double_done(&shactx, &b->hdr.hash.shad);
 
 	num = pull_varint(&p, &len);
+	if (!p || num == 0 || num > len || num > 1000000)
+		return tal_free(b);
 	b->tx = tal_arr(b, struct bitcoin_tx *, num);
 	b->txids = tal_arr(b, struct bitcoin_txid, num);
 	for (i = 0; i < num; i++) {
 		b->tx[i] = pull_bitcoin_tx_only(b->tx, &p, &len);
+		if (!b->tx[i])
+			return tal_free(b);
 		b->tx[i]->chainparams = chainparams;
 		bitcoin_txid(b->tx[i], &b->txids[i]);
 	}
@@ -265,15 +320,49 @@ void towire_bitcoin_blkid(u8 **pptr, const struct bitcoin_blkid *blkid)
 }
 
 
+/* A stable internal discriminator for BTG regtest. This preserves the
+ * existing 32-byte internal wire format while the user-visible BOLT genesis
+ * remains shared with Bitcoin regtest. */
+static const u8 btg_regtest_wire_id[32] = {
+	0x42, 0x54, 0x47, 0x2d, 0x52, 0x45, 0x47, 0x54,
+	0x45, 0x53, 0x54, 0x2d, 0x43, 0x4c, 0x4e, 0x2d,
+	0x49, 0x44, 0x2d, 0x56, 0x31, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+};
+
 void towire_chainparams(u8 **cursor, const struct chainparams *chainparams)
 {
+	if (chainparams->btg_forkid) {
+		towire_u8_array(cursor, btg_regtest_wire_id, sizeof(btg_regtest_wire_id));
+		return;
+	}
 	towire_bitcoin_blkid(cursor, &chainparams->genesis_blockhash);
 }
 
 void fromwire_chainparams(const u8 **cursor, size_t *max,
 			  const struct chainparams **chainparams)
 {
-	struct bitcoin_blkid genesis;
-	fromwire_bitcoin_blkid(cursor, max, &genesis);
-	*chainparams = chainparams_by_chainhash(&genesis);
+	struct bitcoin_blkid wire_id;
+	fromwire_bitcoin_blkid(cursor, max, &wire_id);
+	if (!*cursor) {
+		*chainparams = NULL;
+		return;
+	}
+	if (memcmp(wire_id.shad.sha.u.u8, btg_regtest_wire_id,
+		   sizeof(btg_regtest_wire_id)) == 0) {
+		*chainparams = chainparams_for_network("btg-regtest");
+		return;
+	}
+	/* Old Bitcoin regtest messages carry the real shared genesis hash.
+	 * They must remain Bitcoin regtest even while the active chain is BTG. */
+	const struct chainparams *btc_regtest = chainparams_for_network("regtest");
+	if (btc_regtest && bitcoin_blkid_eq(&wire_id, &btc_regtest->genesis_blockhash)) {
+		*chainparams = btc_regtest;
+		return;
+	}
+	*chainparams = chainparams_by_chainhash(&wire_id);
+	if (!*chainparams) {
+		*cursor = NULL;
+		*max = 0;
+	}
 }

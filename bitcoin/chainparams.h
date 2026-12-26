@@ -44,6 +44,8 @@ struct chainparams {
 	const u32 when_lightning_became_cool;
 	const u8 p2pkh_version;
 	const u8 p2sh_version;
+	/* BTG signature-hash ForkID (0 on non-BTG chains). */
+	const u32 btg_forkid;
 
 	/* Whether this is a test network or not */
 	const bool testnet;

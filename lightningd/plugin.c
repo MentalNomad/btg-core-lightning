@@ -1749,6 +1749,25 @@ static const char *plugin_parse_getmanifest_response(const char *buffer,
 				    buffer + featurestok->start);
 		}
 
+		if (chainparams->btg_forkid && have_featurebits) {
+			static const u32 unsupported[] = {
+				OPT_ZEROCONF,
+				OPT_SHUTDOWN_ANYSEGWIT,
+				OPT_ANCHOR_OUTPUTS_DEPRECATED,
+				OPT_ANCHORS_ZERO_FEE_HTLC_TX,
+				OPT_SPLICE,
+				OPT_DUAL_FUND,
+			};
+			for (size_t p = 0; p < NUM_FEATURE_PLACE; p++) {
+				for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++) {
+					if (feature_offered(fset->bits[p], unsupported[i]))
+						return tal_fmt(plugin,
+							       "feature bit %u is disabled for btg-regtest",
+							       unsupported[i]);
+				}
+			}
+		}
+
 		if (!feature_set_or(ld->our_features, fset)) {
 			return tal_fmt(plugin,
 				    "Custom featurebits already present");

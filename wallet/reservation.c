@@ -363,8 +363,7 @@ static struct command_result *finish_psbt(struct command *cmd,
 		u8 *b32script;
 		enum addrtype type;
 
-		/* FIXME: P2TR for elements! */
-		if (chainparams->is_elements)
+		if (chainparams->is_elements || chainparams->btg_forkid)
 			type = ADDR_BECH32;
 		else
 			type = ADDR_P2TR;
@@ -376,7 +375,7 @@ static struct command_result *finish_psbt(struct command *cmd,
 					    "Failed to generate change address."
 					    " Keys exhausted.");
 
-		if (chainparams->is_elements) {
+		if (type == ADDR_BECH32) {
 			b32script = p2wpkh_for_keyidx(tmpctx, cmd->ld, keyidx);
 		} else {
 			b32script = p2tr_for_keyidx(tmpctx, cmd->ld, keyidx);
@@ -390,8 +389,7 @@ static struct command_result *finish_psbt(struct command *cmd,
 		change_outnum = psbt->num_outputs;
 		psbt_append_output(psbt, b32script, change);
 		/* Add additional weight of output */
-		weight += bitcoin_tx_output_weight(
-				chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
+		weight += bitcoin_tx_output_weight(tal_bytelen(b32script));
 	} else {
 		change_outnum = -1;
 	}
@@ -701,8 +699,7 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
 	if (!b32script) {
 		enum addrtype type;
 
-		/* FIXME: P2TR for elements! */
-		if (chainparams->is_elements)
+		if (chainparams->is_elements || chainparams->btg_forkid)
 			type = ADDR_BECH32;
 		else
 			type = ADDR_P2TR;
@@ -713,7 +710,7 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
 					    "Failed to generate change address."
 					    " Keys exhausted.");
 
-		if (chainparams->is_elements) {
+		if (type == ADDR_BECH32) {
 			b32script = p2wpkh_for_keyidx(tmpctx, cmd->ld, keyidx);
 		} else {
 			b32script = p2tr_for_keyidx(tmpctx, cmd->ld, keyidx);
@@ -735,8 +732,11 @@ static struct command_result *json_addpsbtoutput(struct command *cmd,
 	}
 
 	/* Add additional weight of output */
-	weight = bitcoin_tx_output_weight(
-			chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
+	if (chainparams->btg_forkid)
+		weight = bitcoin_tx_output_weight(tal_bytelen(b32script));
+	else
+		weight = bitcoin_tx_output_weight(chainparams->is_elements
+			? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
 
 	response = json_stream_success(cmd);
 	json_add_psbt(response, "psbt", psbt);

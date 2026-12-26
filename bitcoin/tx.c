@@ -961,7 +961,9 @@ size_t bitcoin_tx_2of2_input_witness_weight(void)
 
 size_t change_weight(void)
 {
-	return bitcoin_tx_output_weight(chainparams->is_elements ? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN : BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
+	return bitcoin_tx_output_weight(chainparams->is_elements || chainparams->btg_forkid
+					? BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN
+					: BITCOIN_SCRIPTPUBKEY_P2TR_LEN);
 }
 
 struct amount_sat change_fee(u32 feerate_perkw,	size_t total_weight)

@@ -12,6 +12,7 @@
 #include <common/onionreply.h>
 #include <common/randbytes.h>
 #include <common/trace.h>
+#include <common/utils.h>
 #include <db/bindings.h>
 #include <db/common.h>
 #include <db/exec.h>
@@ -128,6 +129,9 @@ static void our_addresses_add_for_index(struct wallet *w, u32 i)
 		//assert(legacy);
 		addrtype = ADDR_ALL;
 	}
+
+	if (chainparams->btg_forkid)
+		addrtype &= ADDR_BECH32;
 
 	/* Generate scripts based on address type */
 	if (addrtype == ADDR_P2SH_SEGWIT) {
@@ -1372,7 +1376,7 @@ wallet_htlc_sigs_load(const tal_t *ctx, struct wallet *w, u64 channelid,
 		if (option_anchors)
 			sig.sighash_type = SIGHASH_SINGLE|SIGHASH_ANYONECANPAY;
 		else
-			sig.sighash_type = SIGHASH_ALL;
+			sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
 		tal_arr_expand(&htlc_sigs, sig);
 	}
 	tal_free(stmt);
@@ -1764,7 +1768,7 @@ wallet_stmt2inflight(struct wallet *w, struct db_stmt *stmt,
 				 tal_hex(tmpctx, db_col_arr(tmpctx, stmt,
 							    "last_sig", u8)));
 
-		last_sig.sighash_type = SIGHASH_ALL;
+		last_sig.sighash_type = bitcoin_sighash_type_for_chainparams(last_tx->chainparams);
 		inflight_set_last_tx(inflight, last_tx, last_sig);
 	} else
 		db_col_ignore(stmt, "last_sig");
@@ -2080,7 +2084,7 @@ static struct channel *wallet_stmt2channel(struct wallet *w, struct db_stmt *stm
 							    "last_tx", u8)));
 		last_sig = tal(tmpctx, struct bitcoin_signature);
 		db_col_signature(stmt, "last_sig", &last_sig->s);
-		last_sig->sighash_type = SIGHASH_ALL;
+		last_sig->sighash_type = bitcoin_sighash_type_for_chainparams(last_tx->chainparams);
 	} else {
 		db_col_ignore(stmt, "last_sig");
 		last_tx = NULL;

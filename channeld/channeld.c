@@ -1177,7 +1177,7 @@ static struct bitcoin_signature *unraw_sigs(const tal_t *ctx,
 		if (option_anchor_outputs)
 			sigs[i].sighash_type = SIGHASH_SINGLE|SIGHASH_ANYONECANPAY;
 		else
-			sigs[i].sighash_type = SIGHASH_ALL;
+			sigs[i].sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
 	}
 	return sigs;
 }
@@ -2213,7 +2213,7 @@ static struct commitsig_info *handle_peer_commit_sig(struct peer *peer,
 	}
 
 	/* SIGHASH_ALL is implied. */
-	commit_sig.sighash_type = SIGHASH_ALL;
+	commit_sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
 	htlc_sigs = unraw_sigs(tmpctx, raw_sigs,
 			       channel_has_anchors(peer->channel));
 
@@ -3974,7 +3974,7 @@ static void resume_splice_negotiation(struct peer *peer,
 	/* BOLT-a8b9f495cac28124c69cc5ee429f9ef2bacb9921 #2:
 	 * Both nodes:
 	 *   - MUST sign the transaction using SIGHASH_ALL */
-	splice_sig.sighash_type = SIGHASH_ALL;
+	splice_sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
 
 	bitcoin_tx = bitcoin_tx_with_psbt(tmpctx, current_psbt);
 
@@ -4107,7 +4107,7 @@ static void resume_splice_negotiation(struct peer *peer,
 		/* BOLT-a8b9f495cac28124c69cc5ee429f9ef2bacb9921 #2:
 		 * Both nodes:
 		 *   - MUST sign the transaction using SIGHASH_ALL */
-		their_sig->sighash_type = SIGHASH_ALL;
+		their_sig->sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
 		their_sig->s = *their_txsigs_tlvs->shared_input_signature;
 
 		/* Set the commit_sig on the commitment tx psbt */
@@ -4783,7 +4783,7 @@ static void splice_initiator_user_finalized(struct peer *peer)
 	 * we can build a complete `tx_signatures` message when there are two
 	 * or more shared outputs between mulitple peers */
 
-	splice_sig.sighash_type = SIGHASH_ALL;
+	splice_sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
 
 	bitcoin_tx = bitcoin_tx_with_psbt(tmpctx, ictx->current_psbt);
 

@@ -868,7 +868,7 @@ json_to_address_scriptpubkey(const tal_t *ctx,
 			witness_ok = (witness_program_len == 20 ||
 				       witness_program_len == 32);
 		} else
-			witness_ok = true;
+			witness_ok = !chainparams->btg_forkid;
 
 		if (!witness_ok)
 			return ADDRESS_PARSE_UNRECOGNIZED;

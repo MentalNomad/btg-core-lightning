@@ -134,7 +134,7 @@ static bool fixup_sig(struct keypair *kp)
 	u8 der[73];
 
 	fromwire_secp256k1_ecdsa_signature(&valcursor, &vallen, &sig.s);
-	sig.sighash_type = SIGHASH_ALL;
+	sig.sighash_type = bitcoin_sighash_type_for_chainparams(chainparams);
 
 	/* If that didn't parse, or there are more bytes
 	 * left, ignore it */
